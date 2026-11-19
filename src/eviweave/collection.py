@@ -20,9 +20,9 @@ SNAPSHOT_SCRIPT = Path(__file__).with_name('snapshot_runner.py').read_text()
 BLOB_SCRIPT = Path(__file__).with_name('blobs.py').read_text()
 
 
-def collect_tests(case, input_directory, out, *, shared_chunks=None):
+def collect_tests(case, input_directory, out, *, shared_chunks=None, action_timeout=30):
     from .replay import replay_case
-    return replay_case(case, input_directory, out, observer_factory=lambda actions, inputs, case:
+    return replay_case(case, input_directory, out, action_timeout=action_timeout, observer_factory=lambda actions, inputs, case:
                        ReplayTrajectoryCollector(Path(out) / 'tests', actions, shared_chunks=shared_chunks))
 
 
@@ -84,8 +84,8 @@ class ReplayTestCollector:
         if self.by_action[action['id']]:
             self.before = self._capture(runtime, action['id'] + '_before')
 
-    def run_action(self,runtime,action):
-        return runtime.run(action['command'],action['id'])
+    def run_action(self,runtime,action,*,timeout):
+        return runtime.run(action['command'],action['id'],timeout=timeout)
 
     def after_action(self, runtime, action, result):
         after = self._capture(runtime, action['id'] + '_after')
@@ -199,10 +199,10 @@ class ReplayTrajectoryCollector(ReplayTestCollector):
         self.trajectory=Trajectory(self.out)
         self.trajectory.start(self.snapshots['initial'])
 
-    def run_action(self,runtime,action):
+    def run_action(self,runtime,action,*,timeout):
         script=BLOB_SCRIPT+'\n'+Path(__file__).with_name('trace_guest.py').read_text()
         script+='\nprint(json.dumps(execute(json.load(sys.stdin),BlobStore)))\n'
-        return runtime.run(action['command'],action['id'],observer_script=script)
+        return runtime.run(action['command'],action['id'],timeout=timeout,observer_script=script)
 
     def after_action(self,runtime,action,result):
         from .trajectory import read_trace

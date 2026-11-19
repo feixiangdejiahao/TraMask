@@ -29,7 +29,7 @@ def source_role(path,event):
         kind,value,arguments=interpreter_entry(argv)
         if path.startswith('<stdin>') and kind!='stdin':return 'source_input'
         if kind in {'module','file'} and value is not None:name=Path(value).name
-    if name in {'cat','grep','head','tail','sed'}:return 'source_input'
+    if name in {'cat','grep','rg','head','tail','sed','git'}:return 'source_input'
     if name in {'bandit','ruff','mypy','pyright'}:
         for argument in arguments:
             if argument.startswith('-'):continue
@@ -50,6 +50,14 @@ class ContextProgram:
         self.extra=defaultdict(set);self.unresolved=set()
         self.version_alternatives=defaultdict(set)
         self.sites=defaultdict(set);self.resolved=set();self.caller_sites={};self.node_effects={};self.summaries={}
+        self.module_candidates=defaultdict(list);self.module_matches={};self.go_packages=defaultdict(list)
+        self.go_symbols={}
+        for path,versions in context['source_versions'].items():
+            self.module_candidates[posixpath.basename(path)].append(path)
+            if path.endswith('.go'):self.go_packages[posixpath.dirname(path)].extend(versions)
+        caller_domain=context['source_versions'] if context['execution'] is None else context['input_versions']
+        self.caller_materials=tuple(material for path,versions in caller_domain.items()
+                                    if posixpath.splitext(path)[1] in SUFFIXES for material in versions)
 
     @classmethod
     def from_source(cls, graph):
@@ -70,7 +78,7 @@ class ContextProgram:
         return self.modules[material]
 
     def module_paths(self,origin,name,level=0):
-        current=self.materials[origin]['path'];suffix=PurePosixPath(current).suffix
+        current=self.materials[origin]['path'];suffix=posixpath.splitext(current)[1]
         root=posixpath.dirname(current)
         if suffix=='.py':
             if level:
@@ -80,14 +88,21 @@ class ContextProgram:
             ends=[b+'.py' for b in bases]+[b+'/__init__.py' for b in bases]
         else:
             base=posixpath.normpath(posixpath.join(root,name)) if name.startswith('.') else name
-            ends=[base] if PurePosixPath(base).suffix in SUFFIXES else [base+s for s in sorted(SUFFIXES)]+[base+'/index'+s for s in ('.ts','.js')]
-        return sorted({m for path,versions in self.context['source_versions'].items()
-                       if any(path==end or (not level and not name.startswith('.') and path.endswith('/'+end)) for end in ends)
-                       for m in versions})
+            ends=[base] if posixpath.splitext(base)[1] in SUFFIXES else [base+s for s in sorted(SUFFIXES)]+[base+'/index'+s for s in ('.ts','.js')]
+        paths=set()
+        for end in ends:
+            if not level and not name.startswith('.'):
+                if end not in self.module_matches:
+                    self.module_matches[end]=[path for path in self.module_candidates[posixpath.basename(end)]
+                                              if path==end or path.endswith('/'+end)]
+                paths.update(self.module_matches[end])
+            elif end in self.context['source_versions']:
+                paths.add(end)
+        return sorted({m for path in paths for m in self.context['source_versions'][path]})
 
     def bindings(self,material):
         if material in self.imports:return self.imports[material]
-        g=self.load(material);bindings={};suffix=PurePosixPath(self.materials[material]['path']).suffix
+        g=self.load(material);bindings={};suffix=posixpath.splitext(self.materials[material]['path'])[1]
         for n in g.nodes:
             node=n['ast'];text=g.text(node)
             if suffix=='.py' and node.type in {'import_statement','import_from_statement'}:
@@ -130,6 +145,20 @@ class ContextProgram:
                 (s['name']==name or (name=='default' and s['ast'].parent is not None and
                                     g.text(s['ast'].parent).startswith('export default')))}
 
+    def go_functions(self,material,name):
+        directory=posixpath.dirname(self.materials[material]['path'])
+        if directory not in self.go_symbols:
+            symbols=defaultdict(list);versions=defaultdict(set)
+            for target in self.go_packages[directory]:
+                info=self.materials[target];g=self.load(target)
+                for issue in g.issues:self.unresolved.add(issue['kind']+':'+info['path'])
+                versions[info['path']].add(info['sha256'])
+                for scope in g.scopes:
+                    if scope['kind']=='function':symbols[scope['name']].append((target,scope['id']))
+            self.go_symbols[directory]=symbols,versions
+        symbols,versions=self.go_symbols[directory]
+        return symbols[name],versions
+
     def resolve(self,material,nid):
         if (material,nid) in self.resolved:return self.calls[material,nid]
         self.resolved.add((material,nid))
@@ -140,13 +169,12 @@ class ContextProgram:
         imports=self.bindings(material)
         for name,callee,call in node['calls']:
             if callee is None:continue
-            paths=[];export=name
+            paths=[];export=name;package=None
             if callee.type in IDENTS:
                 binding=g._binding(node['scope'],g.text(callee))
                 if binding in imports:paths,export=imports[binding]
-                elif PurePosixPath(self.materials[material]['path']).suffix=='.go':
-                    parent=posixpath.dirname(self.materials[material]['path'])
-                    paths=[m for p,versions in self.context['source_versions'].items() if p.endswith('.go') and posixpath.dirname(p)==parent for m in versions]
+                elif posixpath.splitext(self.materials[material]['path'])[1]=='.go':
+                    package=self.go_functions(material,name)
             elif callee.type in MEMBERS:
                 base=callee.child_by_field_name('object') or callee.child_by_field_name('operand') or callee.child_by_field_name('value')
                 if base is not None:
@@ -162,15 +190,18 @@ class ContextProgram:
             elif callee.type=='scoped_identifier':
                 parts=g.text(callee).split('::')
                 if len(parts)==2:paths=self.module_paths(material,'./'+parts[0]);export=parts[1]
-            versions=defaultdict(set)
-            for target in paths:versions[self.materials[target]['path']].add(self.materials[target]['sha256'])
-            for target in paths:
-                for resolved in self.functions(target,export):
-                    if len(versions[self.materials[target]['path']])>1:
-                        self.version_alternatives[material,nid,call.start_byte,call.end_byte,'direct'].add(resolved)
-                        self.unresolved.add('source_version_not_bound:'+self.materials[target]['path'])
-                        continue
-                    targets.add(resolved);self.sites[material,nid].add((call.start_byte,call.end_byte,*resolved,'direct'))
+            if package is None:
+                versions=defaultdict(set)
+                for target in paths:versions[self.materials[target]['path']].add(self.materials[target]['sha256'])
+                functions=(resolved for target in paths for resolved in self.functions(target,export))
+            else:functions,versions=package
+            for resolved in functions:
+                target=resolved[0]
+                if len(versions[self.materials[target]['path']])>1:
+                    self.version_alternatives[material,nid,call.start_byte,call.end_byte,'direct'].add(resolved)
+                    self.unresolved.add('source_version_not_bound:'+self.materials[target]['path'])
+                    continue
+                targets.add(resolved);self.sites[material,nid].add((call.start_byte,call.end_byte,*resolved,'direct'))
         self.calls[material,nid].update(targets)
         return targets
 
@@ -256,7 +287,7 @@ class ContextProgram:
                 if s['parent']==parent and s['name'] in {'setUp','setup_method'}:
                     header=g.scopes[scope]['header'];self.setup_call(material,header,(material,s['id']))
                     result.add((material,header))
-        if PurePosixPath(self.materials[material]['path']).suffix=='.py':
+        if posixpath.splitext(self.materials[material]['path'])[1]=='.py':
             parameters=g.scopes[scope]['params'];paths={material}
             directory=posixpath.dirname(self.materials[material]['path'])
             paths.update(m for p,versions in self.context['source_versions'].items() if p.endswith('/conftest.py') and
@@ -291,14 +322,12 @@ class ContextProgram:
         if (material,scope) in self.caller_sites:return self.caller_sites[material,scope]
         name=self.load(material).scopes[scope]['name'];result=set()
         candidates={material}
-        domain=self.context['source_versions'] if self.context['execution'] is None else self.context['input_versions']
-        for path,versions in domain.items():
-            if name.startswith('<'):continue
-            if PurePosixPath(path).suffix not in SUFFIXES:continue
-            for candidate in versions:
+        if not name.startswith('<'):
+            encoded=name.encode()
+            for candidate in self.caller_materials:
                 info=self.materials[candidate];key=info['path'],info['sha256']
                 raw=self.cache[key].raw if key in self.cache else self.read_source(info)[0]
-                if name.encode() in raw:candidates.add(candidate)
+                if encoded in raw:candidates.add(candidate)
         for source in candidates:
             g=self.load(source)
             for n in list(g.nodes):
@@ -472,9 +501,11 @@ class ContextProgram:
 
 
 class TrajectorySlicer:
-    def __init__(self,manifest_path):
-        self.manifest_path=Path(manifest_path).resolve();self.manifest=read_manifest(self.manifest_path)
-        self.trajectory=TrajectoryGraph(self.manifest['trajectory']);self.cache={};self.programs={};self.views={};self.sources={};self.closures={}
+    def __init__(self,manifest_path,*,manifest=None,trajectory=None):
+        self.manifest_path=Path(manifest_path).resolve()
+        self.manifest=read_manifest(self.manifest_path) if manifest is None else manifest
+        self.trajectory=TrajectoryGraph(self.manifest['trajectory']) if trajectory is None else trajectory
+        self.cache={};self.programs={};self.views={};self.sources={};self.closures={}
         self.source_contents={};self.store=BlobStore(self.trajectory.path.parent/'blobs')
         self.documents={str(self.manifest_path):self.manifest,str(self.trajectory.path):self.trajectory.data}
         self.material_refs={};self.code_versions=defaultdict(list)

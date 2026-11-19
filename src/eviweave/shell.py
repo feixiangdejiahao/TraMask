@@ -111,7 +111,21 @@ def shell_tokens(text, *, header_only=True):
 
 
 def shell_words(text, *, header_only=True):
-    text = text.split('\n', 1)[0] if header_only else text
+    if header_only:
+        quote, escaped = None, False
+        for index, char in enumerate(text):
+            if escaped:
+                escaped = False
+            elif char == '\\' and quote != "'":
+                escaped = True
+            elif quote:
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == '\n':
+                text = text[:index]
+                break
     stream = StringIO(text)
     lexer = shlex.shlex(stream,
                         posix=True, punctuation_chars=";&|<>")
@@ -413,6 +427,8 @@ def invocation_signal(tokens):
         kind = "test_runner"
     elif executable in {"go", "cargo", "deno", "dotnet", "bun"} and "test" in args:
         kind = "test_runner"
+    elif executable in {'go', 'deno'} and args[:1] == ['run']:
+        kind = 'script_invocation'
     elif executable in {"npm", "pnpm", "yarn"} and any(re.fullmatch(r"(?:test|tests|spec)(?::[\w-]+)*", arg) for arg in args):
         kind = "test_script"
     elif executable in {"make", "gmake", "mvn", "mvnw", "gradle", "gradlew", "rake"} and any(re.search(r"(?:^|[:_-])(test|check|spec)s?(?:$|[:_-])", arg) for arg in args):

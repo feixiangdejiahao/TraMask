@@ -14,7 +14,10 @@ def decode_source(path, raw):
 def decode_material(path, raw):
     """Keep readable invalid Python source while reporting its encoding error."""
     if PurePosixPath(path).suffix != '.py':
-        return raw.decode('utf-8'), None
+        try:
+            return raw.decode('utf-8'), None
+        except UnicodeDecodeError as error:
+            return None, str(error)
     try:
         return decode_source(path, raw), None
     except (SyntaxError, UnicodeDecodeError) as error:

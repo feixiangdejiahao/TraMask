@@ -6,6 +6,7 @@ none of these annotations remove code, materials or prior dependency edges.
 import ast
 from collections import defaultdict
 import gzip
+import io
 import json
 from pathlib import Path
 import posixpath
@@ -19,12 +20,15 @@ def write_behavior_graph(path, graph):
     """Lossless storage of one shared version, including all uncertain facts."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(graph, ensure_ascii=False, separators=(',', ':')).encode()
-    path.write_bytes(gzip.compress(raw, compresslevel=6, mtime=0))
+    with path.open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb',
+                                              compresslevel=6, mtime=0) as compressed:
+        with io.TextIOWrapper(compressed, encoding='utf-8', newline='') as text:
+            json.dump(graph, text, ensure_ascii=False, separators=(',', ':'))
 
 
 def read_behavior_graph(path):
-    return json.loads(gzip.decompress(Path(path).read_bytes()))
+    with gzip.open(path, 'rt', encoding='utf-8') as stream:
+        return json.load(stream)
 
 
 def indexes(graph):

@@ -271,7 +271,7 @@ class TrajectoryGraph:
         basis={m:'snapshot' for versions in state.values() for m in versions}
         for m,k in self.before[execution]:
             if k=='uses_code':basis[m]='observed_code_input'
-        reads=defaultdict(set)
+        reads=defaultdict(set);bytecode_proofs=defaultdict(set)
         for e in self.by_execution[execution]:
             v=self.events[e]
             for material,kind in self.before[e]:
@@ -279,6 +279,9 @@ class TrajectoryGraph:
             if v['kind'] in {'read','mapped'}:
                 material=self.materials[v['material']];reads[material['path']].add(v['material'])
                 basis[v['material']]=v['kind']
+                binding=v.get('bytecode_source')
+                if binding is not None and binding.get('basis') in {'bytecode_equivalence','pytest_bytecode_equivalence'}:
+                    bytecode_proofs[v['material']].update(binding['materials'])
         for path,versions in reads.items():state[path]=sorted(versions)
         unresolved_bytecode=[]
         for path,versions in list(reads.items()):
@@ -286,17 +289,13 @@ class TrajectoryGraph:
             filename=Path(path).name.split('.cpython-',1)[0]+'.py' if '/__pycache__/' in path else Path(path).name[:-1]
             source=str(Path(path).parent.parent/filename) if '/__pycache__/' in path else str(Path(path).with_suffix('.py'))
             if source in reads:continue
-            candidates=set()
-            for e in self.by_execution[execution]:
-                row=self.events[e]
-                if row['kind'] in {'read','mapped'} and row['material'] in versions and row.get('bytecode_source') is not None:
-                    binding=row['bytecode_source']
-                    if binding.get('basis') in {'bytecode_equivalence','pytest_bytecode_equivalence'}:candidates.update(binding['materials'])
+            candidates=set().union(*(bytecode_proofs[version] for version in versions))
             for version in versions:
+                if candidates:break
                 if version not in self.bytecode_sources:
                     ancestors=self.slice([version],direction='backward')['materials']
                     self.bytecode_sources[version]=[m for m in ancestors if self.materials[m]['kind']=='file' and self.materials[m]['path']==source]
-                if not candidates:candidates.update(self.bytecode_sources[version])
+                candidates.update(self.bytecode_sources[version])
             if candidates:
                 state[source]=sorted(candidates);reads[source].update(candidates)
                 for m in candidates:basis[m]='compiled_source_relation'

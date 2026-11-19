@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 from bisect import bisect_left
 from pathlib import PurePosixPath
 
-from .anchors import _call_name
+from .anchors import JSX_ELEMENTS, _call_name, jsx_element_parts
 from .evidence import ASSIGN, CALLS, FUNCTION_NODES, IDENTS, LOOPS, MEMBERS, OBS, STRINGS
 
 
@@ -113,6 +113,8 @@ class BehaviorIndex:
         self._assignments = []
         while todo:
             ast, statement, guards, frames = todo.pop()
+            if ast.type == 'jsx_closing_element':
+                continue
             statement = owners.get(ast.id, statement)
             if ast.type in FUNCTION_NODES and ast.id not in graph.scope_nodes:
                 self.issues.append({'kind': 'function_as_source_input', 'range': _span(ast),
@@ -127,7 +129,7 @@ class BehaviorIndex:
                             parent.type in MEMBERS and ast in [parent.child_by_field_name(f) for f in ('attribute', 'field', 'property')] or
                             parent.type == 'keyword_argument' and ast == parent.child_by_field_name('name')):
                         self._identifier_reads[statement].append(ast)
-                if ast.type in CALLS | MEMBERS | SUBSCRIPTS | TRANSFERS.keys() | {'assert_statement'}:
+                if graph.is_call(ast) or ast.type in MEMBERS | SUBSCRIPTS | TRANSFERS.keys() | JSX_ELEMENTS | {'assert_statement'}:
                     self._operation(ast, statement, guards, frames)
             children = []
             false_guards = list(guards)
@@ -135,6 +137,9 @@ class BehaviorIndex:
             if ast.type in CONDITIONALS and condition is not None:
                 false_guards.append({'statement': statement, 'range': _span(condition), 'polarity': False})
             for child in ast.named_children:
+                bound = graph.bound_call(ast)
+                if bound is not None and (_span(child) == bound['callee_range'] or child.type == 'type_arguments'):
+                    continue
                 child_guards, child_frames = list(guards), list(frames)
                 if ast.type in FUNCTION_NODES and child == ast.child_by_field_name('body'):
                     child_guards = []
@@ -175,7 +180,8 @@ class BehaviorIndex:
 
     def _operation(self, ast, statement, guards, frames):
         graph = self.graph
-        kind = ('call' if ast.type in CALLS else 'assert' if ast.type == 'assert_statement'
+        kind = ('call' if graph.is_call(ast) else 'jsx_element' if ast.type in JSX_ELEMENTS
+                else 'assert' if ast.type == 'assert_statement'
                 else 'annotation' if ast.type == 'attribute' and self.suffix == '.rs'
                 else TRANSFERS[ast.type] if ast.type in TRANSFERS
                 else 'subscript_read' if ast.type in SUBSCRIPTS else 'member_read')
@@ -191,12 +197,22 @@ class BehaviorIndex:
               'guards': guards, 'frames': frames, 'observation': None,
               'execution': 'static', 'targets': [], 'callback_values': [], 'unknowns': []}
         if kind == 'call':
+            bound = graph.bound_call(ast)
             callee = ast.child_by_field_name('function') or ast.child_by_field_name('constructor') or ast.child_by_field_name('macro')
+            if bound is not None and ast.type == 'type_conversion_expression':
+                callee = ast.child_by_field_name('type')
             op['name'] = graph.text(callee) if ast.type == 'macro_invocation' else _call_name(graph.raw, ast)
             if callee is not None:
                 op['callee'] = self._port(callee, 'callee', statement)
-                if callee.type in MEMBERS:
+                if bound is None and callee.type in MEMBERS:
                     op['receiver'] = self._port(_member_base(callee), 'receiver', statement)
+            if bound is not None:
+                op['name'] = bound['name']
+                op['nominal_callee'] = bound['nominal']
+                op['source_callable'] = bound['declaration']
+                op['type_arguments'] = [{'role': 'typearg:' + str(i), 'range': span,
+                    'text': graph.raw[span[0]:span[1]].decode(), 'kind': 'static_type_argument'}
+                    for i, span in enumerate(bound['type_argument_ranges'])]
             args = ast.child_by_field_name('arguments')
             if args is not None:
                 positional = 0
@@ -213,12 +229,17 @@ class BehaviorIndex:
                     if arg.type in {'list_splat', 'dictionary_splat', 'spread_element', 'variadic_argument'}:
                         port['unknowns'].append('expanded_argument_positions')
                     op['arguments'].append(port)
+            elif bound is not None:
+                op['arguments'] = [self._port(value, 'positional:' + str(i), statement)
+                                   for i, value in enumerate(graph.call_values(ast))]
             if ast.type == 'macro_invocation':
                 op['unknowns'].append('macro_expansion_and_argument_roles')
             if op['name'] and OBS.match(op['name']):
                 op['observation'] = {'kind': 'name_candidate', 'inputs': [p['role'] for p in op['arguments']],
                                      'timing': 'at_call_after_operand_evaluation', 'reached': 'not_established'}
             op['unknowns'].append('callee_effects_and_exceptions')
+            if self.suffix == '.go' and bound is None and callee is not None and callee.type in {'index_expression', 'generic_type'}:
+                op['unknowns'].append('callee_nominal_binding_not_established')
             for call, target, relation in graph.call_sites[statement]:
                 if call == ast:
                     if relation == 'direct':
@@ -226,6 +247,17 @@ class BehaviorIndex:
                     else:
                         op['callback_values'].append({'scope': target, 'relation': 'passed_callable',
                                                       'invocation': 'not_established'})
+        elif kind == 'jsx_element':
+            component, attributes, children = jsx_element_parts(graph.raw, ast)
+            op['name'] = graph.text(component).rsplit('.', 1)[-1] if component is not None else '<fragment>'
+            if component is not None:
+                op['callee'] = self._port(component, 'component', statement)
+            op['arguments'] = [self._port(value, role, statement) for role, value in attributes]
+            op['arguments'].extend(self._port(child, 'child:' + str(number), statement)
+                                   for number, child in enumerate(children))
+            op['unknowns'].append('jsx_component_identity_and_rendering_not_established')
+            if any(role.startswith('spread:') for role, _ in attributes):
+                op['unknowns'].append('expanded_jsx_properties')
         elif kind.startswith(('member_', 'subscript_')):
             member = next((ast.child_by_field_name(f) for f in ('attribute', 'field', 'property')
                            if ast.child_by_field_name(f) is not None), None)
@@ -302,7 +334,7 @@ class BehaviorIndex:
                         definition['value_kind'] = 'direct_reference'
                     elif right.type in FRESH['.py' if self.suffix == '.py' else '.js'] and self.suffix in REFERENCE_LANGUAGES:
                         definition['value_kind'] = 'fresh_allocation'
-                    elif right.type in CALLS:
+                    elif graph.is_call(right):
                         definition['value_kind'] = 'call_result'
                     elif right.type in STRINGS | {'integer', 'int_literal', 'float', 'float_literal', 'number', 'true', 'false', 'none', 'nil', 'boolean_literal'}:
                         definition['value_kind'] = 'literal'
@@ -577,6 +609,11 @@ class BehaviorIndex:
         ids = {op['id'] for op in operations}
         definitions = [d for statement in sorted(selected) for d in self._view_definitions_by_statement[statement]]
         scopes = {self.graph.nodes[n]['scope'] for n in selected}
+        # An empty callable has no body statement. Its retained declaration can
+        # still supply parameters or be a lexical call/callback target.
+        scopes.update(d['binding'][0] for d in definitions)
+        scopes.update(target['scope'] for op in operations
+                      for target in op['targets'] + op['callback_values'])
         for scope in list(scopes):
             parent = self.graph.scopes[scope]['parent']
             while parent is not None:

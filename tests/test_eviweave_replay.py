@@ -185,13 +185,13 @@ def test_replay_and_collection_run_together_on_a_real_git_fixture(repo, tmp_path
                 process.stdout = json.dumps(snapshot).encode()
             return process
 
-        def run(self, command, label, *, observer_script):
-            seen.append(command)
+        def run(self, command, label, *, observer_script, timeout):
+            seen.append((command, timeout))
             directory = self.output / 'calls' / label
             directory.mkdir(parents=True)
             (directory / 'command.sh').write_text(command)
             guest=tmp_path/'guest-traces'/label;guest.parent.mkdir(exist_ok=True)
-            request={'command': command, 'workdir': str(root), 'env': {}, 'timeout': 30,
+            request={'command': command, 'workdir': str(root), 'env': {}, 'timeout': timeout,
                      'root':str(root),'trace_directory':str(guest),'output':str(directory/'output.bin')}
             process=subprocess.run([sys.executable,'-I','-c',observer_script],input=json.dumps(request).encode(),capture_output=True,check=True)
             shutil.copytree(guest,directory/'trace')
@@ -209,8 +209,9 @@ def test_replay_and_collection_run_together_on_a_real_git_fixture(repo, tmp_path
 
     monkeypatch.setattr(core, 'open_container', local_container)
     out = tmp_path / 'run'
-    result = collect_tests({'id': 'synthetic', 'image': 'fixture', 'base_commit': base}, raw, out)
-    assert seen == commands and result['state_validation_passed']
+    result = collect_tests({'id': 'synthetic', 'image': 'fixture', 'base_commit': base}, raw, out, action_timeout=90)
+    assert seen == [(command, 90) for command in commands] and result['state_validation_passed']
+    assert read_json(out / 'plan.json')['timeout'] == 90
     manifest = read_json(result['step_a']['manifest'])
     retained = [u for u in manifest['tests'] if u['retained_at_submission']]
     assert len(retained) == 1
@@ -219,7 +220,7 @@ def test_replay_and_collection_run_together_on_a_real_git_fixture(repo, tmp_path
     records = history_records(result['step_a']['manifest'])
     source = next(r for r in records if r['text'] == 'def test_x(): assert True\n')
     assert read_context(source['source']) == 'def test_x(): assert True\n'
-    assert seen == commands
+    assert [command for command, timeout in seen] == commands
     from eviweave.slicing import slice_targets
     slice_targets(result['step_a']['manifest'], out / 'slicing')
     moved = tmp_path / 'moved-run'

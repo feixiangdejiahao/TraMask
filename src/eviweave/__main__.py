@@ -19,6 +19,7 @@ def main():
     collect.add_argument('--out', type=Path, required=True)
     collect.add_argument('--base-commit')
     collect.add_argument('--shared-chunks', type=Path, help='Share captured chunks with other collections')
+    collect.add_argument('--action-timeout', type=float, default=30)
     history = commands.add_parser('history', help='Export Step B id/text/source material from an A manifest')
     history.add_argument('--manifest', type=Path, required=True)
     history.add_argument('--out', type=Path, required=True, help='New output JSON file')
@@ -52,6 +53,10 @@ def main():
     candidate.add_argument('--members',type=int,nargs=2)
     candidate.add_argument('--partition',choices=['ports','relations','flow','boundary'],default='ports')
     candidate.add_argument('--out',type=Path,required=True)
+    combinations = commands.add_parser('combinations', help='Select up to ten A+B pairs from a replay manifest')
+    combinations.add_argument('--manifest', type=Path, required=True)
+    combinations.add_argument('--out', type=Path, required=True, help='New output directory')
+    combinations.add_argument('--typescript', type=Path, help='Path to the TypeScript 6.0.3 module')
     baseline = commands.add_parser('baseline', help='Run a retained test on its submitted checkpoint')
     baseline.add_argument('--manifest', type=Path, required=True)
     baseline.add_argument('--test-id', required=True)
@@ -62,6 +67,11 @@ def main():
     baseline.add_argument('--build', action='append', default=[])
     baseline.add_argument('--env', action='append', default=[], metavar='NAME=VALUE')
     args = parser.parse_args()
+    if args.action == 'combinations':
+        from .material_combinations import write_combinations
+        summary = write_combinations(args.manifest, args.out, typescript=args.typescript)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
     if args.action=='compare':
         from .comparison import compare_slices
         summary=compare_slices(args.directory,args.out,modes=args.partitions)
@@ -121,7 +131,8 @@ def main():
         return 0
     if args.action == 'collect':
         case = load_case(args.case_id, args.input_directory, args.base_commit)
-        result = collect_tests(case, args.input_directory, args.out, shared_chunks=args.shared_chunks)
+        result = collect_tests(case, args.input_directory, args.out, shared_chunks=args.shared_chunks,
+                               action_timeout=args.action_timeout)
         print(json.dumps({k: result[k] for k in ('status', 'state_validation_passed', 'step_a')}, indent=2))
         return 0 if result['state_validation_passed'] else 2
     result = run_selected_test(args.manifest, args.test_id, args.command, args.out,

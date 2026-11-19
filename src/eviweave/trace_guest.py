@@ -19,6 +19,7 @@ import stat
 import struct
 import sys
 import time
+import traceback
 import types
 
 LIBC=ctypes.CDLL(None,use_errno=True)
@@ -113,7 +114,7 @@ class Recorder:
     def forget_path(self,path):
         if path is None or path.startswith(('/proc/','/sys/')):return
         try:state=os.stat(path)
-        except FileNotFoundError:return
+        except (FileNotFoundError,NotADirectoryError):return
         self.file_cache.pop((state.st_dev,state.st_ino),None)
 
     def path(self,pid,address,dirfd=-100):
@@ -188,6 +189,18 @@ class Recorder:
             source=args[1] if nr==40 else args[0] if nr==326 else args[2]
             destination=args[0] if nr in {40,16} else args[2]
             entry.update(copy_source=self.fd(pid,source),copy_destination=self.fd(pid,destination),copy_fd=destination)
+            source_file,destination_file=entry['copy_source'],entry['copy_destination']
+            if source_file and destination_file and 'version' in source_file and 'version' in destination_file:
+                if nr in {40,326}:
+                    source_pointer=args[2] if nr==40 else args[1]
+                    destination_pointer=0 if nr==40 else args[3]
+                    source_offset=(struct.unpack('q',self.memory(pid,source_pointer,8))[0]
+                                   if source_pointer else source_file['position'])
+                    destination_offset=(struct.unpack('q',self.memory(pid,destination_pointer,8))[0]
+                                        if destination_pointer else destination_file['position'])
+                    if destination_file['append']:destination_offset=destination_file['version']['bytes']
+                else:source_offset,destination_offset=0,0
+                entry['copy_offsets']=source_offset,destination_offset
         if nr in EXEC:
             at=1 if nr==322 else 0
             entry['argv']=self.argv(pid,args[at+1])
@@ -265,7 +278,11 @@ class Recorder:
             if before and 'file_id' in before:self.file_cache.pop(before['file_id'],None)
             after=self.fd(pid,item['copy_fd'])
             if source and before and after and 'version' in source and 'version' in after:
-                self.event('file_copy',pid,source=source['version'],previous=before['version'],version=after['version'],syscall=nr)
+                source_offset,destination_offset=item['copy_offsets']
+                count=source['version']['bytes'] if nr==16 else retval
+                self.event('file_copy',pid,source=source['version'],previous=before['version'],version=after['version'],syscall=nr,
+                           bytes=count,source_size=source['version']['bytes'],source_range=[source_offset,source_offset+count],
+                           target_range=[destination_offset,destination_offset+count])
             else:self.event('unresolved_kernel_copy',pid,syscall=nr,bytes=retval)
 
     def exec(self,pid):
@@ -278,16 +295,48 @@ class Recorder:
                    executable=self.at_path(os.readlink(f'/proc/{pid}/exe')))
 
 
+def _exec_tracee(request,output,error_fd):
+    """A fork child must never unwind into the observer's caller."""
+    operation='setsid'
+    try:
+        os.setsid()
+        operation='chdir';os.chdir(request['workdir'])
+        operation='dup2 stdout';os.dup2(output.fileno(),1)
+        operation='dup2 stderr';os.dup2(output.fileno(),2)
+        operation='ptrace(TRACEME)';ptrace(TRACEME,0)
+        operation='SIGSTOP';os.kill(os.getpid(),signal.SIGSTOP)
+        operation='execve';os.execve('/bin/sh',['/bin/sh','-c',request['command']],{**os.environ,**request['env']})
+    except BaseException as error:
+        # This is a process boundary, not recovery: the parent raises the
+        # original OS failure, or the full traceback of a programming error.
+        failure={'operation':operation,'traceback':traceback.format_exc()}
+        if isinstance(error,OSError):
+            failure.update(errno=error.errno,strerror=error.strerror,
+                           filename=error.filename,filename2=error.filename2)
+        os.write(error_fd,json.dumps(failure).encode())
+    finally:
+        os._exit(127)
+
+
+def _raise_startup_error(stream):
+    data=stream.read()
+    if not data:return
+    failure=json.loads(data)
+    if 'errno' in failure:
+        error=OSError(failure['errno'],failure['strerror'],failure['filename'],None,failure['filename2'])
+        raise error from RuntimeError('Tracee startup failed during '+failure['operation'])
+    raise RuntimeError('Tracee startup failed during '+failure['operation']+':\n'+failure['traceback'])
+
+
 def execute(request,store_type):
     if sys.platform!='linux' or platform.machine()!='x86_64':raise RuntimeError('The research observer requires Linux/x86-64')
     started=time.monotonic();recorder=Recorder(request,store_type)
-    output=open(request['output'],'wb');child=os.fork()
+    # The startup pipe closes on a successful exec; failed children report
+    # before _exit, including failures after the initial ptrace stop.
+    output=open(request['output'],'wb');error_read,error_write=os.pipe();child=os.fork()
     if child==0:
-        os.setsid();os.chdir(request['workdir']);os.dup2(output.fileno(),1);os.dup2(output.fileno(),2)
-        ptrace(TRACEME,0);os.kill(os.getpid(),signal.SIGSTOP)
-        os.execve('/bin/sh',['/bin/sh','-c',request['command']],{**os.environ,**request['env']})
-    output.close();os.waitpid(child,0);recorder.activities[child]=-1
-    ptrace(SETOPTIONS,child,0,OPTIONS);ptrace(SYSCALL,child)
+        _exec_tracee(request,output,error_write)
+    os.close(error_write);output.close();startup=os.fdopen(error_read,'rb')
     live={child};detaching=set();timed_out=False;root_code=None;unclaimed={};ready=deque()
     def timeout(signum,frame):
         nonlocal timed_out
@@ -295,8 +344,18 @@ def execute(request,store_type):
         for pid in live:
             try:os.kill(pid,signal.SIGKILL)
             except ProcessLookupError:pass
-    previous=signal.signal(signal.SIGALRM,timeout);signal.setitimer(signal.ITIMER_REAL,request['timeout'])
+    previous=None
     try:
+        _,status=os.waitpid(child,0)
+        if not os.WIFSTOPPED(status):
+            live.remove(child)
+            _raise_startup_error(startup)
+            raise RuntimeError(f'Tracee exited before its initial stop: {os.waitstatus_to_exitcode(status)}')
+        if os.WSTOPSIG(status)!=signal.SIGSTOP:
+            raise RuntimeError(f'Unexpected tracee startup stop: {os.WSTOPSIG(status)}')
+        recorder.activities[child]=-1
+        ptrace(SETOPTIONS,child,0,OPTIONS);ptrace(SYSCALL,child)
+        previous=signal.signal(signal.SIGALRM,timeout);signal.setitimer(signal.ITIMER_REAL,request['timeout'])
         while live:
             pid,status=ready.popleft() if ready else os.waitpid(-1,0x40000000)
             if pid not in recorder.activities:
@@ -357,11 +416,15 @@ def execute(request,store_type):
                     for process in live:
                         try:os.kill(process,signal.SIGSTOP);detaching.add(process)
                         except ProcessLookupError:pass
+        _raise_startup_error(startup)
     finally:
-        signal.setitimer(signal.ITIMER_REAL,0);signal.signal(signal.SIGALRM,previous);recorder.log.close()
+        if previous is not None:
+            signal.setitimer(signal.ITIMER_REAL,0);signal.signal(signal.SIGALRM,previous)
+        startup.close();recorder.log.close()
         for pid in live:
             try:os.kill(pid,signal.SIGKILL)
             except ProcessLookupError:pass
+        if child in live:os.waitpid(child,0)
     size=Path(request['output']).stat().st_size
     return {'returncode':-1 if timed_out else root_code,'timed_out':timed_out,
             'status':'timeout' if timed_out else 'completed','elapsed_seconds':time.monotonic()-started,

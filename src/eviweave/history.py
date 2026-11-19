@@ -32,8 +32,10 @@ def read_context(source, *, base=None):
     path = Path(filename)
     if not fragment:
         return path.read_bytes().decode('utf-8')
-    parts = fragment.removeprefix('/').split('/')
     value = read_json(path)
+    parts = fragment.removeprefix('/').split('/')
+    if parts[0] == 'steps':
+        return value['steps'][int(parts[1])][parts[2]]
     if len(parts) == 1:
         return value[parts[0]]
     collection, index = parts
@@ -52,11 +54,29 @@ def read_source_bytes(source, *, base=None, documents=None):
     path = Path(filename)
     if not fragment:
         return path.read_bytes()
-    collection, index = fragment.removeprefix('/').split('/')
     if documents is None:documents={}
     if path not in documents:documents[path]=read_json(path)
+    parts = fragment.removeprefix('/').split('/')
+    if parts[0] == 'steps':
+        return documents[path]['steps'][int(parts[1])][parts[2]].encode()
+    collection, index = parts
     entry = documents[path][collection][index if collection=='materials' else int(index)]
     return BlobStore(path.parent / 'blobs').read(entry['sha256'])
+
+
+def step_contexts(trajectory_path, action_ids, *, trajectory=None):
+    """Raw text beside selected actions; no reasoning extraction or indexing."""
+    path = Path(trajectory_path).resolve()
+    numbers = {int(a.split('_', 1)[0][1:]) for a in action_ids}
+    result = []
+    value = read_json(path) if trajectory is None else trajectory
+    for index, step in enumerate(value['steps']):
+        if step['step_id'] not in numbers:
+            continue
+        for field in ('message', 'reasoning_content'):
+            if field in step and isinstance(step[field], str) and step[field].strip():
+                result.append(str(path) + '#/steps/' + str(index) + '/' + field)
+    return result
 
 
 def load_materials(manifest_path):
@@ -74,8 +94,8 @@ def load_materials(manifest_path):
     return manifest, materials_from_manifest(manifest_path, manifest, trajectory)
 
 
-def materials_from_manifest(manifest_path, manifest, trajectory):
-    """Read B material from an already parsed collection descriptor."""
+def materials_from_manifest(manifest_path, manifest, trajectory, *, include_streams=True, read_files=True):
+    """Read B material; code search may leave raw pipe chunks in A for lazy IO."""
     manifest_path = Path(manifest_path)
     replay = Path(manifest['replay'])
     plan = read_json(replay / 'plan.json')
@@ -84,11 +104,10 @@ def materials_from_manifest(manifest_path, manifest, trajectory):
     for collection in ('source_versions', 'unobserved_source_candidates'):
         for index, entry in enumerate(manifest[collection]):
             source = str(manifest_path) + '#/' + collection + '/' + str(index)
-            try:
+            text, error = None, None
+            if read_files:
                 raw = BlobStore(manifest_path.parent / 'blobs').read(entry['sha256'])
                 text, error = decode_material(entry['path'], raw)
-            except UnicodeDecodeError as failure:
-                text,error=None,str(failure)
             material = {'source': source, 'text': text, 'kind': 'file',
                         'path': entry['path'], 'sha256': entry['sha256']}
             if error is not None:
@@ -116,11 +135,14 @@ def materials_from_manifest(manifest_path, manifest, trajectory):
         graph_path=Path(manifest['trajectory'])
         for identity,entry in trajectory['materials'].items():
             if entry['kind'] not in {'stream','code_input'}:continue
+            if entry['kind']=='stream' and not include_streams:continue
             source=str(graph_path)+'#/materials/'+identity
-            raw=BlobStore(graph_path.parent/'blobs').read(entry['sha256'])
             material={'source':source,'kind':'output','action_id':None,'origin':'replay'}
-            try:material['text']=raw.decode('utf-8')
-            except UnicodeDecodeError as failure:material.update(text=None,source_error=str(failure))
+            material['text'] = None
+            if read_files or entry['kind'] == 'stream':
+                raw=BlobStore(graph_path.parent/'blobs').read(entry['sha256'])
+                try:material['text']=raw.decode('utf-8')
+                except UnicodeDecodeError as failure:material.update(text=None,source_error=str(failure))
             if entry['kind']=='code_input':material.update(kind='file',path=entry['path'],sha256=entry['sha256'])
             materials.append(material)
     return materials

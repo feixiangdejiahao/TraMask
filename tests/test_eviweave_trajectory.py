@@ -580,3 +580,16 @@ def test_optimized_bytecode_verification_uses_the_cache_optimization_level(tmp_p
     proof=verify({'blobs':str(store.directory),'sources':{code_id:base64.b64encode(code).decode()},
                   'entries':[{'event':'cache','cache':cache_id,'sources':[code_id],'rewrite':False,'optimize':1}]},BlobStore)
     assert proof['cache']['matched_sources']==[code_id]
+
+
+def test_probe_below_a_regular_file_is_an_absent_path(tmp_path):
+    from eviweave.trace_guest import Recorder
+    file = tmp_path / 'repro.ts'
+    file.write_text('console.log(1)')
+    recorder = Recorder({'root': str(tmp_path), 'trace_directory': str(tmp_path / 'trace'),
+                         'output': str(tmp_path / 'output')}, BlobStore)
+    try:
+        recorder.forget_path(str(file / '.npmrc'))
+        assert recorder.count == 0
+    finally:
+        recorder.log.close()

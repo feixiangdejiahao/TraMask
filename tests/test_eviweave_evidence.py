@@ -236,3 +236,12 @@ expect(result).toEqual(['dep']);'''
     assert any(n['source_values'] for n in graph.nodes)
     _,_,text=sliced(code,'function example(dep) { forbidden(dep); }.toString()','test.js')
     assert 'parse(input)' in text and 'expect(result)' in text
+def test_external_module_in_rust_expression_is_not_a_callback():
+    from eviweave.evidence import SourceGraph
+    raw = b'fn main() { let value = { mod hidden; 1 }; consume(value); }'
+    graph = SourceGraph({'id': 'module-expression', 'path': 'test.rs', 'raw': raw})
+    assert not graph.issues
+    declarations = [n for n in graph.nodes if 'hidden' in n['def_names']]
+    assert len(declarations) == 1
+    assert all(s['name'] != 'hidden' for s in graph.scopes)
+    assert any(declarations[0]['id'] in n['data'] for n in graph.nodes)

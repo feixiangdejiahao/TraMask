@@ -1,6 +1,6 @@
 import subprocess
 
-from eviweave.anchors import changed_lines, focused_names, parse_source, rank_units, target_names
+from eviweave.anchors import _parser, changed_lines, focused_names, parse_source, rank_units, rust_macro_calls, target_names
 import pytest
 
 
@@ -23,6 +23,28 @@ def test_real_parsers_return_concrete_call_span(path, code, name):
     assert len(rows) == 1
     (start, end), = rows[0]['anchors']
     assert item['raw'][start:end].decode() == f'x.{name}(1)'
+
+
+def test_rust_macro_calls_keep_nested_harness_and_literal_boundaries():
+    raw = (b'fn check() { insta::assert_snapshot!('
+           b'crate::test_config(config, Some(svg)), @"test_config(fake)"); }')
+    calls = rust_macro_calls(raw, _parser('.rs').parse(raw).root_node)
+    assert [call['name'] for call in calls] == ['test_config', 'Some']
+    harness = calls[0]
+    assert raw[slice(*harness['range'])] == b'crate::test_config(config, Some(svg))'
+    assert [raw[a:b] for a, b in harness['arguments']] == [b'config', b'Some(svg)']
+    assert harness['macro'] == 'insta::assert_snapshot'
+    assert harness['basis'] == 'balanced_rust_macro_tokens'
+    item = source('x.rs', raw.decode())
+    row, = rank_units([item], ['test_config'], mode='calls')
+    assert row['anchors'] == [harness['range']]
+
+
+def test_macro_argument_groups_preserve_nested_values_and_method_spelling():
+    raw = b'fn check() { check!(client.send(Config { limit: 2 }, [x, y]), "client.send(fake)"); }'
+    call, = rust_macro_calls(raw, _parser('.rs').parse(raw).root_node)
+    assert call['spelling'] == 'client.send'
+    assert [raw[a:b] for a, b in call['arguments']] == [b'Config { limit: 2 }', b'[x, y]']
 
 
 def test_state_and_embedded_language_use_the_same_broad_rule():

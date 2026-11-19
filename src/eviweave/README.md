@@ -1,6 +1,38 @@
 # EviWeave 学术原型
 
+## 从 replay 清单选择证据组合
+
+`combinations` 从一次已验证提交状态的采集读取 issue、Patch 和轨迹中的源码及执行证据。它恢复验证程序和实际读入的文件，沿同一操作及源码中的供给和消费关系寻找可配对的证据，再按验证用法选择每条轨迹至多十对。
+
+使用仓库的 Python 依赖。搜索 JavaScript 或 TypeScript 候选需要 Node.js 和 TypeScript 6.0.3。可以在仓库根目录执行 `npm install`，或用 `--typescript /path/to/typescript.js` 指定已安装的编译器。符合内嵌 Go 语言输入的任务还需要本机 `go`，用于解码源码中的字符串。
+
+```sh
+PYTHONPATH=src .venv/bin/python -m eviweave combinations \
+  --manifest /path/to/collection/tests/manifest.json \
+  --out /path/to/new-combinations
+```
+
+- `rankings.json` 记录各条检索路径找到的证据对，`choices.json` 给出最终名次。前 1、5、10 对取同一名单的相应前缀。
+- `packages.json.gz` 保存入选 A、B 的正文和源码地址。附件原文按版本保存在 `source_parts.json.gz`。入选证据引用的共享消费上下文保存在 `consumer_source_contexts.json.gz`。
+- `unresolved.json.gz` 记录无法定位、解码或建立源码及执行关系的位置。原始字节可从 replay 清单引用的版本库回读。
+
+## 轨迹、切片与行为比较
+
 当前实现步骤 A/B/D/F/G 及行为比较：在 replay 中保存历史版本及实际输入输出，整理材料、定位匹配点、恢复切片，再对齐端口、提取行为差异并构建聚类查询。[完整架构与后续实现顺序](ARCHITECTURE.md)覆盖设计稿 A–L。
+
+源码材料搜索中，`search_program_pairs(..., observed_executions=...)` 默认给实际具名 Go consumer 附入 executable producer 历史源码闭包，包括可解析的跨包 helper 与 callback 内潜在依赖；它是可回读的 source/ranges 上下文，不是分支执行证明。registry、interface 和外部依赖的未解绑定继续保留原文与原因。输入自身源码行默认只提供静态模板事实，实际 consumer 端口另行合并；外部 source caller 等 root 来源仍需分别诊断。显式内部消融仍可使用 `validation_input_roots='internal'` 和低层 `consumer_source_context=False`。
+
+`scripts/run_material_budget_n88.py --execution-inputs` 每 case 保存一次 `consumer_source_contexts.json.gz`，预算目录链接同一张表；所选程序中的 context refs 与 parts 均连接到这张表和原 sources。固定因素对照使用 `scripts/pilot_consumer_source_context.py`，两臂显式固定 consumer roots，仅改变源码上下文开关。历史冻结结果不随默认值改变。
+
+同一入口现已合并 Python 的文件／stdin 消费端口。`python_consumer_ports` 沿实际路径、文件句柄或 Popen 输入槽，连接到消费者参数和结果观察；输入或变量被重赋、写入晚于消费、观察早于消费时，不建立该连接。它只表达有限静态协议，历史实现版本和动态 PATH 未确定时仍保留原因。只有输入条件或观察条件形成真实差异才增加比较单元，源码 ID 和连接收据本身不计分。批量输出保存 `python_consumers.json.gz`，两个选择视图都使用同一端口投影。
+
+`material_behavior.MaterialBehaviorBridge(sources).project(program, occurrences=...)` 是 F→H 表示接口。它按原版本共享现有 F 图，将 primary、显式 parts、已有 helper 参数收据和 H 调用／输入坐标接到图上；`returned_consumer_proposals` 用它检查返回消费者模板是否确实属于所选 B。程序只保存引用；同文件其他测试使用过同一变量，不会因此成为本程序的材料。静态依赖、候选观察和未执行的 callback 保留原有证据强度；DSL 内部行为和动态阶段不由这次坐标连接推定。逐材料投影仍扫描源图，已知其计算成本在同文件大量材料时增长较快，不能据共享存储宣称已适合全量即时搜索。
+
+`source_recovery.interpreter_entry_sources` 从已记录 argv 和共享的 `python_launch_requests` 定位归档中的解释器脚本版本；入口源码只供具体调用绑定，不自动增加验证材料。材料恢复入口 `scripts/recover_validation_programs.py` 和批量入口均归档实际代码并接受 `--index`。`source_return_ports.recover_return_ports` 按具体 Go 调用的声明、返回槽与接收者类型共享图，保留多条来路和未知绑定。主搜索和两个选择视图经 `returned_consumer_proposals` 接入 B 实际提供的接收者／返回依赖，内嵌程序的观察接到内部操作，源码身份本身不增加行为信用。返回声明、派生输入和模板表分别共享保存，不将全部源码方法视为所选 B 的材料。
+
+`source_return_shapes` 统一正规化返回路径和其相关绑定；`returned_value_projection` 沿已供应的 factory/map/callable 连接实际参数、捕获值和消费者输入。它们丰富已有材料对的同一个比较位置。B 的事实通过 `MaterialBehaviorBridge.project_source_pieces` 按实际访问的源码查询；完整 `project` 仍投影全部显式材料。局部变量顺序取相关标识符的原位置，源码位置和格式本身不作为行为差异。
+
+Go 泛型调用由原源码绑定器产生 `call_sites`，`go_call_sites` 将同一描述交给 H/F。已绑定的函数调用即使被 parser 表示为转换，也具有调用、参数、结果及定义关系；静态类型参数独立保存。真正的类型转换、未绑定索引调用和跨材料拼接继续保留原语法及未解状态。
 
 ## 单独使用 replay
 
@@ -35,6 +67,8 @@ result = replay_case(case, input_directory, replay_output)  # 独立 replay
 result = collect_tests(case, input_directory, collected_output)  # replay + 步骤 A
 manifest_path = result["step_a"]["manifest"]
 ```
+
+`replay_case` 和 `collect_tests` 的 `action_timeout` 参数控制每条原命令的外层等待，默认 30 秒；CLI 对应 `--action-timeout`。追踪使测试变慢、外层时限截断后续清理时，使用明确的新预算和新输出目录重跑，原命令保持原样。预算写入本轮 `plan.json`。
 
 输出目录必须是新的。执行或采集程序出错时直接抛异常，已经产生的文件供调试使用。单条历史命令失败、超时是原始执行数据，replay 继续后续历史命令，最终提交状态由独立比较判定。
 

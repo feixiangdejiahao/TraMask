@@ -259,6 +259,33 @@ def test_view_reuses_index_and_parse_failures_remain_data():
     assert bad.view([])['issues'] == graph.issues
 
 
+@pytest.mark.parametrize('suffix,code', [
+    ('.ts', 'function empty(x) {}'),
+    ('.go', 'package p\nfunc empty(x int) {}'),
+    ('.rs', 'fn empty(x: i32) {}'),
+])
+def test_empty_callable_parameter_keeps_its_declaring_scope(suffix, code):
+    behavior = index(code, suffix)
+    view = behavior.view([node['id'] for node in behavior.graph.nodes])
+    parameter, = [d for d in view['definitions'] if d['binding'][1] == 'x']
+    scopes = {scope['id']: scope for scope in view['scopes']}
+    assert scopes[parameter['binding'][0]]['name'] == 'empty'
+    assert scopes[parameter['binding'][0]]['parent'] in scopes
+    assert view['operations'] == []
+
+
+def test_empty_call_and_callback_targets_keep_scope_metadata_without_execution_claim():
+    behavior = index('function empty() {}\nempty(); register(empty);', '.ts')
+    view = behavior.view([node['id'] for node in behavior.graph.nodes])
+    scopes = {scope['id']: scope for scope in view['scopes']}
+    call, = calls(behavior, 'empty')
+    register, = calls(behavior, 'register')
+    assert scopes[call['targets'][0]['scope']]['name'] == 'empty'
+    callback, = register['callback_values']
+    assert scopes[callback['scope']]['name'] == 'empty'
+    assert callback['invocation'] == 'not_established'
+
+
 def test_loop_allocations_keep_iteration_identity_unknown_after_the_loop():
     behavior = index('for i in range(2):\n a=[]\n b=a\na.append(1)\n')
     receiver = calls(behavior, 'append')[0]['receiver']

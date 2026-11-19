@@ -129,6 +129,17 @@ def test_attached_inline_argument_is_recognized_as_script_invocation():
     assert invocation['signal']['kind'] == 'inline_executable_script'
 
 
+def test_multiline_quoted_script_preserves_program_and_literal_write():
+    program = ('from pathlib import Path\n'
+               'Path("/tmp/check.py").write_text("assert 1\\n")\n'
+               'print("ready")\n')
+    rows = commands([action('s1_c0', 'python -c ' + shlex.quote(program))])
+    invocation, = rows['invocations']
+    assert invocation['signal']['lexical_tokens'] == ['python', '-c', program]
+    assert rows['source_literals'][0]['path'] == '/tmp/check.py'
+    assert rows['source_literals'][0]['content'] == 'assert 1\n'
+
+
 def test_unquoted_heredoc_preserves_backslashes_unaffected_by_shell(repository):
     command = 'cat >test_x.py <<PY\ns = "line\\n"\nPY\n'
     subprocess.run(['bash', '-c', command], cwd=repository, check=True)

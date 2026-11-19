@@ -39,7 +39,7 @@ def load_case(case_id, input_directory, base_commit=None):
     return case
 
 
-def replay_case(case, input_directory, out, *, observer_factory=None):
+def replay_case(case, input_directory, out, *, observer_factory=None, action_timeout=30):
     """Freeze four raw inputs, execute every observed action, validate checkpoint.
 
     A new run needs a new output directory. Command failures/timeouts are data;
@@ -59,7 +59,7 @@ def replay_case(case, input_directory, out, *, observer_factory=None):
                  'memory': str(config['environment'].get('memory_mb', 8192)) + 'm'}
     write_json(out / 'plan.json', {'case': case, 'inputs': input_refs,
                                   'boundary': boundary, 'action_ids': [a['id'] for a in actions],
-                                  'environment_overlay': ENV, 'timeout': 30, 'resources': resources})
+                                  'environment_overlay': ENV, 'timeout': action_timeout, 'resources': resources})
     records = []
     with open_container(case['image'], case['base_commit'], out / 'runtime',
                         trace_commands=observer.trace_commands if observer else False,**resources) as runtime:
@@ -70,7 +70,8 @@ def replay_case(case, input_directory, out, *, observer_factory=None):
             write_json(out / 'progress.json', {'completed_actions': len(records), 'action_id': action['id']})
             if observer:
                 observer.before_action(runtime, action)
-            result = observer.run_action(runtime,action) if observer else runtime.run(action['command'], action['id'])
+            result = (observer.run_action(runtime, action, timeout=action_timeout) if observer else
+                      runtime.run(action['command'], action['id'], timeout=action_timeout))
             write_json(runtime.output / 'calls' / action['id'] / 'archived_expected.json', action['expected'])
             result['original_returncode'] = action['expected']['returncode']
             records.append(result)

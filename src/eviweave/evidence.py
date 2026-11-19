@@ -74,8 +74,9 @@ def strongly_connected_components(nodes, successors):
 
 
 class SourceGraph:
-    def __init__(self, source, *, source_error=None):
+    def __init__(self, source, *, source_error=None, call_sites=()):
         self.source = source
+        self.bound_call_sites = {tuple(site['range']): site for site in call_sites}
         self.raw = source['raw']
         self.root = None
         self.nodes, self.scopes = [], []
@@ -104,6 +105,19 @@ class SourceGraph:
 
     def text(self, node):
         return self.raw[node.start_byte:node.end_byte].decode() if node is not None else ''
+
+    def bound_call(self, node):
+        site = self.bound_call_sites.get((node.start_byte, node.end_byte))
+        return site if site is not None and site['ast_type'] == node.type else None
+
+    def is_call(self, node):
+        return node.type in CALLS or self.bound_call(node) is not None
+
+    def call_values(self, node):
+        if self.bound_call(node) is not None and node.type == 'type_conversion_expression':
+            return [node.child_by_field_name('operand')]
+        args = node.child_by_field_name('arguments')
+        return [] if args is None else list(args.named_children)
 
     def _new_scope(self, ast, parent, name, kind, header):
         sid = len(self.scopes)
@@ -199,22 +213,26 @@ class SourceGraph:
                         for name in self.scopes[sid]['parameter_order']:self.scopes[sid]['parameter_kinds'][name]='positional_only'
                         continue
                     if parameter.type=='keyword_separator':keyword_only=True;continue
-                    binding = (parameter.child_by_field_name('name') or parameter.child_by_field_name('pattern')
+                    bindings = parameter.children_by_field_name('name')
+                    binding = ((bindings[0] if bindings else None) or parameter.child_by_field_name('pattern')
                                or (parameter if parameter.type in IDENTS else None))
                     if binding is None and parameter.type in {'typed_parameter','default_parameter','typed_default_parameter'}:
                         binding = parameter.named_children[0]
                     if parameter.type in {'list_splat_pattern','dictionary_splat_pattern'}:binding=parameter
-                    names=self._names(binding)
+                    names=([name for part in bindings for name in self._names(part)]
+                           if bindings else self._names(binding))
                     self.scopes[sid]['params'].update(names)
                     self.scopes[sid]['parameter_order'].extend(names)
-                    kind=('var_positional' if binding is not None and binding.type=='list_splat_pattern' else
+                    kind=('var_positional' if parameter.type=='variadic_parameter_declaration'
+                          or binding is not None and binding.type=='list_splat_pattern' else
                           'var_keyword' if binding is not None and binding.type=='dictionary_splat_pattern' else
                           'keyword_only' if keyword_only else 'positional_or_keyword')
                     for name in names:self.scopes[sid]['parameter_kinds'][name]=kind
                     if kind=='var_positional':keyword_only=True
             receiver = node.child_by_field_name('receiver')
             if receiver is not None:
-                self.scopes[sid]['params'].update(self._names(receiver))
+                self.scopes[sid]['params'].update(name for parameter in receiver.named_children
+                    for binding in parameter.children_by_field_name('name') for name in self._names(binding))
             if body.type in BLOCKS:
                 self._emit_block(body, sid, set(), ())
             else:
@@ -339,7 +357,12 @@ class SourceGraph:
                 return []
             # Function-valued arguments are explicit callbacks, not flattened
             # statements in the caller's scope.
-            self._emit(node, item['scope'], set(), ())
+            emitted = self._emit(node, item['scope'], set(), ())
+            if node.child_by_field_name('body') is None:
+                # External Rust modules and bodyless declarations supply a
+                # declaration dependency, not an executable callback scope.
+                item['data'].update(emitted)
+                return []
             sid = self.scope_nodes[node.id]
             self.scopes[sid]['creator'] = item['id']
             item['callback_scopes'].add(sid)
@@ -413,9 +436,13 @@ class SourceGraph:
         if node.type == 'assert_statement':
             item['observation'] = True
             item['state_names'].update(self._value_names(node))
-        if node.type in CALLS:
+        if self.is_call(node):
+            bound = self.bound_call(node)
             name = _call_name(self.raw, node) if node.type != 'macro_invocation' else self.text(node.child_by_field_name('macro'))
             callee = node.child_by_field_name('function') or node.child_by_field_name('constructor')
+            if bound is not None:
+                name = bound['name']
+                callee = self.root.descendant_for_byte_range(*[bound['base_range'][0], bound['base_range'][1] - 1])
             args = node.child_by_field_name('arguments')
             if node.type == 'macro_invocation':
                 args = next((c for c in node.named_children if c.type=='token_tree'),None)
@@ -432,6 +459,10 @@ class SourceGraph:
                     effect_names.update(self._value_names(args))
                 item['state_names'].update(effect_names)
                 item['escapes'].append(effect_names)
+            if bound is not None:
+                values = self.call_values(node)
+                item['state_names'].update(set().union(*(self._value_names(value) for value in values)))
+                return [('node', value, None) for value in values]
         if node.type in MEMBERS:
             base = (node.child_by_field_name('object') or node.child_by_field_name('operand')
                     or node.child_by_field_name('value'))
@@ -461,7 +492,10 @@ class SourceGraph:
             if current.type in IDENTS:result.add(self.text(current))
             elif current.type in STRINGS|FUNCTION_NODES:continue
             elif current.type in MEMBERS:result.update(self._base_names(current))
-            elif current.type in CALLS:
+            elif self.is_call(current):
+                if self.bound_call(current) is not None:
+                    todo.extend(self.call_values(current))
+                    continue
                 args=current.child_by_field_name('arguments')
                 callee=current.child_by_field_name('function') or current.child_by_field_name('constructor')
                 if args is not None:todo.append(args)
@@ -604,9 +638,9 @@ class SourceGraph:
                     for target in callable_targets(binding):
                         self.callees[node['id']].add(target)
                         self.call_sites[node['id']].append((ast,target,'direct'))
-                args = ast.child_by_field_name('arguments')
-                if args is not None:
-                    for value in self._value_names(args):
+                arguments = self.call_values(ast)
+                if arguments:
+                    for value in set().union(*(self._value_names(arg) for arg in arguments)):
                         binding = self._binding(node['scope'],value)
                         for target in callable_targets(binding):
                             node['callback_scopes'].add(target)
@@ -625,13 +659,13 @@ class SourceGraph:
     def criterion(self, start, end):
         if self.issues:return None
         ast = self.root.descendant_for_byte_range(start, end-1)
-        if ast.type in MEMBERS and ast.parent is not None and ast.parent.type in CALLS:
+        if ast.type in MEMBERS and ast.parent is not None and self.is_call(ast.parent):
             if ast.parent.child_by_field_name('function') == ast:
                 ast = ast.parent
         statement = self.statement_at(ast.start_byte, ast.end_byte)
         if statement is None:
             return None
-        kind = ('call' if ast.type in CALLS else 'input_string' if ast.type in STRINGS
+        kind = ('call' if self.is_call(ast) else 'input_string' if ast.type in STRINGS
                 else 'field' if ast.type in MEMBERS else 'value')
         return {'node':statement, 'start':ast.start_byte, 'end':ast.end_byte, 'kind':kind}
 

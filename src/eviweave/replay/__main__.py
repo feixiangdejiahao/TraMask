@@ -12,9 +12,10 @@ def main():
     parser.add_argument('--input-directory', type=Path, required=True)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--base-commit')
+    parser.add_argument('--action-timeout', type=float, default=30)
     args = parser.parse_args()
     case = load_case(args.case_id, args.input_directory, args.base_commit)
-    result = replay_case(case, args.input_directory, args.out)
+    result = replay_case(case, args.input_directory, args.out, action_timeout=args.action_timeout)
     print(json.dumps({key: result[key] for key in ('status', 'actions_executed', 'state_validation_passed', 'checkpoint')}, indent=2))
     return 0 if result['state_validation_passed'] else 2
 
