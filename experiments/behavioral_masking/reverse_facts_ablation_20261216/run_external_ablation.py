@@ -21,11 +21,12 @@ from experiments.behavioral_masking.ecgc_all_20261215.hybrid import deliveries
 from experiments.behavioral_masking.ecgc_joint_20261216.materials import inputs
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
     build_reverse_facts_packet,
+    compact_diff_for_planner,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# Pre-registered 12 unseen new_repo behavioral deliveries across P(1)/A(4)/B(4)/L(3)
+# Pre-registered 12 and 30 unseen new_repo behavioral deliveries across P/A/B/L
 # and 5 languages (Go, Python, TypeScript, JavaScript, Rust).
 EXT12 = [
     "7d23475a7d29609c",  # P, TS, valibot
@@ -40,6 +41,27 @@ EXT12 = [
     "936842642d2a5c54",  # L, TS, happy-dom
     "9b67aceb08129876",  # L, Py, kombu
     "750ed4eb106a8f39",  # L, Go, expr
+]
+
+EXT30 = EXT12 + [
+    "df172b7afe4f596e",  # A, Go, updo
+    "10fabb62d6acaa5a",  # A, Go, kgateway
+    "16ea80e29552b284",  # A, Py, textual
+    "72042f04212c0737",  # A, Go, go-critic
+    "840fd9a64f36de44",  # A, Py, gql
+    "dd9c31b59c3ece68",  # A, Go, onedump
+    "585a4042cd5f554c",  # B, Go, arcane
+    "a35d4929c60b3674",  # B, Go, go-critic
+    "0ea290ddd6322971",  # B, Go, opa
+    "156ea234ddd92d55",  # B, Rust, oxvg
+    "08066cb8cb11817a",  # B, Go, termenv
+    "2ca3e3de6e3f99ae",  # B, Go, dasel
+    "b9346c50eca181d0",  # B, Go, etree
+    "0521c2ef80a60ea5",  # B, JS, katex
+    "6488076e18f279f4",  # B, Go, kgateway
+    "719929959d55e972",  # L, Go, kcp-go
+    "b8b4ab7850aedbc0",  # L, TS, happy-dom
+    "3aaea37c5f5548fe",  # L, Go, opa
 ]
 
 PLANNER_SYSTEM = """Design up to 10 minimal public API distinguishing experiments for an implementation under development.
@@ -121,10 +143,16 @@ def run_one(key: str, arm: str, case_meta: dict, out_root: Path) -> dict:
     ws, programs, sites, prior, issue, sources = args
     patch_text = Path(case_meta["patch"]).read_text(errors="replace")
     pairs_struct, pairs_text = _render_pairs(prior, programs)
-    diff_text = _render_diff(patch_text)
+    diff_text = (
+        compact_diff_for_planner(patch_text, max_chars=9000)
+        if arm == "reverse_facts"
+        else _render_diff(patch_text)
+    )
 
     t_extract0 = time.monotonic()
-    facts_pkt = build_reverse_facts_packet(patch_text, args, obs, pairs=pairs_struct)
+    facts_pkt = build_reverse_facts_packet(
+        patch_text, args, obs, pairs=pairs_struct, issue_text=issue
+    )
     extract_sec = round(time.monotonic() - t_extract0, 3)
 
     dst = out_root / arm / key
@@ -183,9 +211,11 @@ def run_one(key: str, arm: str, case_meta: dict, out_root: Path) -> dict:
 
 def main():
     out_root = Path(sys.argv[1])
+    cohort_name = sys.argv[2] if len(sys.argv) > 2 else "ext12"
+    cohort = EXT30 if cohort_name == "ext30" else EXT12
     out_root.mkdir(parents=True, exist_ok=True)
     recs = deliveries()
-    jobs = [(key, arm) for key in EXT12 for arm in ("control", "reverse_facts")]
+    jobs = [(key, arm) for key in cohort for arm in ("control", "reverse_facts")]
     rows = []
     with ThreadPoolExecutor(max_workers=8) as pool:
         futs = {
@@ -202,7 +232,7 @@ def main():
                 flush=True,
             )
 
-    rows.sort(key=lambda r: (EXT12.index(r["key"]), r["arm"]))
+    rows.sort(key=lambda r: (cohort.index(r["key"]), r["arm"]))
     cols = list(rows[0].keys())
     with (out_root / "runs.tsv").open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, delimiter="\t")

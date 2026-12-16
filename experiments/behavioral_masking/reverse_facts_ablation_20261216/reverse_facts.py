@@ -1,15 +1,17 @@
-"""Pure-program Reverse Behavioral Fact Extractor (0 LLM calls).
+"""Pure-program Reverse Behavioral Fact Extractor v2 (0 LLM calls).
 
-Extracts two complementary, language-agnostic structural fact sets anchored to
-the submitted production diff and the developer's validation trajectory:
+Extracts four general, language-agnostic structural fact sets anchored to the
+submitted production diff and the developer's validation trajectory:
 
-1. Patch-side decision & early-exit skeleton (modified functions/defaults,
-   early returns/throws/guards, and conditional branches in production files).
-2. Trajectory reverse consumption & joint-coverage facts (diff-anchored
-   producer->consumer chains with multi-consumer reads preserved, state/version
-   transitions, and JointConditions already-covered vs split-observed gaps).
-
-Designed to supplement (never hide or replace) intact trajectory snippets.
+1. Patch-side decision, default-parameter & early-exit skeleton (plus compact
+   diff trimming to avoid duplicating boilerplate hunks in the planner prompt).
+2. Diff-added public entries/options coverage audit (round-robin reverse chain
+   allocation + explicit listing of diff-added entries with zero trajectory runs).
+3. Trajectory reverse consumption chains (diff-anchored, multi-consumer reads
+   preserved, state/version transitions retained).
+4. Split-observed conditions (JointConditions single-API gaps) AND Cross-feature
+   co-occurrence gaps (diff-touched public features tested separately in
+   different trajectory snippets, never jointly in any single snippet).
 """
 
 from bisect import bisect_right
@@ -17,11 +19,16 @@ from collections import defaultdict
 import re
 
 from eviweave.agentic_construct import split_prod_patch_by_file
+from eviweave.observation_gaps import HOSTS
 from eviweave.observation_search import JointConditions, projection_name
 from eviweave.path_selection import Uses, syntax_key
 
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 _MEMBER_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]{1,})")
+_CLI_FLAG_RE = re.compile(r"['\"](--[a-z][a-z0-9-]{2,})['\"]")
+_OPTION_KEY_RE = re.compile(
+    r"(?:['\"]([a-zA-Z][a-zA-Z0-9_-]{3,})['\"]\s*:|\b([a-z][a-zA-Z0-9_]{3,})\s*\?:)"
+)
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@\s*(.*)$")
 _DEF_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
@@ -55,10 +62,6 @@ _GENERIC_API_RE = re.compile(
 _BOILERPLATE_ERR_RE = re.compile(r"^if\s+err\s*!=\s*nil\b")
 _BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BOOL_OR_NULL = {"true", "false", "none", "null", "undefined", "nil"}
-
-
-def _is_bare_var(expr: str) -> bool:
-    return bool(_BARE_IDENT_RE.match(expr)) and expr.lower() not in _BOOL_OR_NULL
 _TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:__tests__|tests?|spec|specs|testdata|fixtures?)(?:/|$)"
     r"|(?:_test\.go|\.test\.[^/]+|\.spec\.[^/]+|test_[^/]+\.py)$",
@@ -76,8 +79,19 @@ _STOPWORDS = {
     "set", "tuple", "bool", "float", "bytes", "args", "kwargs", "value",
     "result", "data", "item", "index", "key", "val", "opts", "options",
     "config", "state", "context", "ctx", "node", "name", "path", "line",
-    "text", "code", "msg", "message", "check", "test", "assert",
+    "text", "code", "msg", "message", "check", "test", "assert", "default",
+    "help", "action", "store_true", "required", "dest", "metavar", "type",
+    "description", "title", "version", "format", "output", "input", "file",
+    "files", "info", "warn", "debug", "logger", "logging", "super", "init",
+    "__init__", "new", "get", "set", "has", "add", "remove", "delete",
+    "update", "create", "build", "parse", "run", "call", "apply", "start",
+    "stop", "open", "close", "read", "write", "load", "save", "dump",
+    "next", "prev", "first", "last", "push", "pop", "keys", "values", "items",
 }
+
+
+def _is_bare_var(expr: str) -> bool:
+    return bool(_BARE_IDENT_RE.match(expr)) and expr.lower() not in _BOOL_OR_NULL
 
 
 def _clean_line(text: str, limit: int = 120) -> str:
@@ -114,16 +128,68 @@ def _split_diff_files(patch_text: str) -> list[tuple[str, str]]:
     return out
 
 
-def extract_patch_decisions(submitted_patch: str, *, max_chars: int = 2400) -> dict:
-    """Extract compact decision, default-parameter, and early-exit skeleton from prod diff."""
+def compact_diff_for_planner(submitted_patch: str, *, max_chars: int = 9000) -> str:
+    """Trim pure-comment/import boilerplate from production diff when paired with decision skeleton."""
+    prod_files = _split_diff_files(submitted_patch)
+    if not prod_files:
+        return submitted_patch[:max_chars]
+    out_files = []
+    for rel_path, diff_text in prod_files:
+        kept = []
+        for line in diff_text.splitlines():
+            if line.startswith(("diff --git", "+++", "---", "@@")):
+                kept.append(line)
+                continue
+            if line.startswith("index "):
+                continue
+            body = line[1:].strip() if line.startswith(("+", "-", " ")) else line.strip()
+            if not body:
+                continue
+            if body.startswith(("//", "#", "/*", "*", '"""', "'''")):
+                continue
+            if line.startswith(" ") and body.startswith(("import ", "from ", "use ")):
+                continue
+            kept.append(line)
+        if len(kept) > 2:
+            out_files.append("\n".join(kept))
+    joined = "\n\n".join(out_files)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 24].rsplit("\n", 1)[0] + "\n[...diff compacted...]"
+    return joined
+
+
+def extract_patch_decisions(
+    submitted_patch: str, *, issue_text: str = "", max_chars: int = 1900
+) -> dict:
+    """Extract compact decision/early-exit skeleton AND public diff-added entries/options."""
     prod_files = _split_diff_files(submitted_patch)
     touched_symbols: set[str] = set()
+    public_features: list[str] = []  # CLI flags, option keys, exported/issue-named public entries
+    seen_pub: set[str] = set()
+    issue_tokens = {
+        t.lower() for t in _IDENT_RE.findall(issue_text) if t.lower() not in _STOPWORDS
+    } | {f.lower() for f in re.findall(r"--[a-z][a-z0-9-]{2,}", issue_text)}
     file_entries: list[str] = []
+
+    def _record_public(token: str, *, force: bool = False):
+        tok = token.strip()
+        if not tok or tok.startswith("_"):
+            return
+        low = tok.lower()
+        if low in _STOPWORDS or len(tok) < 4:
+            return
+        if tok.endswith(("Error", "Exception", "Warning")):
+            return
+        if not force and issue_tokens and low not in issue_tokens:
+            return
+        if low not in seen_pub:
+            seen_pub.add(low)
+            public_features.append(tok)
 
     for rel_path, diff_text in prod_files:
         cur_line = 0
         cur_fn = ""
-        entries: list[tuple[int, str]] = []  # (priority, formatted_line)
+        entries: list[tuple[int, str]] = []
         seen_lines: set[str] = set()
         raw_lines = diff_text.splitlines()
         for i, line in enumerate(raw_lines):
@@ -160,24 +226,37 @@ def extract_patch_decisions(submitted_patch: str, *, max_chars: int = 2400) -> d
                     if mem.lower() not in _STOPWORDS:
                         touched_symbols.add(mem)
 
-            # Track enclosing def/method signature
+            if is_added:
+                for flag in _CLI_FLAG_RE.findall(body):
+                    _record_public(flag, force=True)
+                for g1, g2 in _OPTION_KEY_RE.findall(body):
+                    _record_public(g1 or g2, force=True)
+                for tok in _IDENT_RE.findall(stripped):
+                    if tok.lower() in issue_tokens:
+                        _record_public(tok, force=True)
+
             dm = _DEF_RE.match(body) or _METHOD_RE.match(body)
             if dm:
                 cur_fn = dm.group(1)
                 if cur_fn.lower() not in _STOPWORDS:
                     touched_symbols.add(cur_fn)
+                if is_added:
+                    is_exported = bool(
+                        re.match(r"^\s*(?:export\s+|pub(?:\([^)]*\))?\s+)", body)
+                    )
+                    _record_public(cur_fn, force=is_exported)
                 if is_added or _DEFAULT_PARAM_RE.search(body):
                     tag = "sig+default" if _DEFAULT_PARAM_RE.search(body) else "sig"
+                    cond_key = f"def|{cur_fn}"
                     item = f"  L{line_no} [{tag}] {_clean_line(body)}"
-                    if item not in seen_lines:
-                        seen_lines.add(item)
+                    if cond_key not in seen_lines:
+                        seen_lines.add(cond_key)
                         entries.append((0 if "default" in tag else 2, item))
                 continue
 
             if not is_added:
                 continue
 
-            # Check for early-exit guard (same line or next added line inside if-body)
             next_body = (
                 raw_lines[i + 1][1:].strip()
                 if i + 1 < len(raw_lines) and raw_lines[i + 1].startswith(("+", " "))
@@ -222,6 +301,7 @@ def extract_patch_decisions(submitted_patch: str, *, max_chars: int = 2400) -> d
     return {
         "prod_files": [p for p, _ in prod_files],
         "touched_symbols": touched_symbols,
+        "added_entries": public_features,
         "text": rendered,
     }
 
@@ -245,7 +325,6 @@ def _symbol_overlap(text: str, touched: set[str]) -> int:
 
 
 def _pair_label_map(uses_dict: dict, pairs: list[dict]) -> dict[str, str]:
-    """Map Uses U# labels to human-readable P#.A/B aliases when present in ranked pairs."""
     by_text: dict[tuple[str, str], list[str]] = defaultdict(list)
     for pair in pairs or ():
         rank = pair.get("rank")
@@ -269,16 +348,32 @@ def _pair_label_map(uses_dict: dict, pairs: list[dict]) -> dict[str, str]:
     return mapping
 
 
+def _is_exec_use(label: str, use: dict) -> bool:
+    return label.startswith("U") and use.get("kind") in HOSTS
+
+
+def _token_in_text(token: str, text: str) -> bool:
+    if token.startswith("--"):
+        return token in text
+    return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", text))
+
+
+def _feature_stem(token: str) -> str:
+    return token.lstrip("-").replace("-", "_").lower()
+
+
 def extract_reverse_trajectory_facts(
     args: tuple,
     obs: dict,
     touched_symbols: set[str],
+    added_entries: list[str],
     pairs: list[dict] | None = None,
     *,
-    max_chains: int = 12,
-    max_splits: int = 10,
+    max_chains: int = 8,
+    max_splits: int = 6,
+    max_cooccur: int = 5,
 ) -> dict:
-    """Extract diff-anchored reverse consumption chains and JointConditions split-observed gaps."""
+    """Extract diff-anchored reverse chains (round-robin), zero-run entries, splits & co-occurrence gaps."""
     index = Uses(*args[:5], obs, syntax_key=syntax_key)
     aliases = _pair_label_map(index.uses, pairs or [])
     newlines = {
@@ -293,7 +388,34 @@ def extract_reverse_trajectory_facts(
     def in_pairs(label: str) -> bool:
         return aliases.get(label, "").startswith("P")
 
-    # 1) Reverse consumption chains with multi-consumer read aggregation
+    exec_uses = {
+        label: use for label, use in index.uses.items() if _is_exec_use(label, use)
+    }
+
+    # --- Improvement 2A: Check which diff-added public entries/flags appear in trajectory exec fragments ---
+    entry_frags: dict[str, set[str]] = {}
+    for entry in added_entries[:40]:
+        matched = {
+            label for label, use in exec_uses.items() if _token_in_text(entry, use.get("text", ""))
+        }
+        entry_frags[entry] = matched
+
+    # Flag diff-added public entries/flags with ZERO or RARE (<=2) trajectory execution
+    unexercised_entries = [
+        f"{e} (0 runs)"
+        for e in added_entries[:35]
+        if not entry_frags.get(e)
+        and (e.startswith("--") or "_" in e or any(c.isupper() for c in e[1:]))
+    ][:5]
+    rare_entries = [
+        f"{e} ({len(entry_frags[e])} runs)"
+        for e in added_entries[:35]
+        if 1 <= len(entry_frags.get(e, ())) <= 2
+        and (e.startswith("--") or "_" in e or any(c.isupper() for c in e[1:]))
+    ][:5]
+    sparse_entries = (unexercised_entries + rare_entries)[:8]
+
+    # --- Improvement 2B: Reverse consumption chains with diff-entry round-robin + multi-consumer reads ---
     grouped_chains: dict[tuple, dict] = {}
     for path in index.routes:
         end = path.calls[-1]
@@ -308,12 +430,19 @@ def extract_reverse_trajectory_facts(
         slot = grouped_chains.get(key)
         if slot is None:
             non_generic = sum(1 for api in chain_apis if not _GENERIC_API_RE.match(api))
+            chain_str = " -> ".join(chain_apis)
             overlap = sum(
                 _symbol_overlap(api, touched_symbols)
                 for api in chain_apis
                 if not _GENERIC_API_RE.match(api)
             )
             overlap += _symbol_overlap(read_txt, touched_symbols)
+            matched_added = [
+                e for e in added_entries[:30]
+                if entry_frags.get(e) and (
+                    _token_in_text(e, chain_str) or _token_in_text(e, read_txt)
+                )
+            ]
             state_notes = []
             for c in path.calls:
                 ev = index.events[c]
@@ -329,23 +458,24 @@ def extract_reverse_trajectory_facts(
                 "anchor": anchor(end),
                 "label": label,
                 "in_pairs": in_pairs(label),
-                "chain": " -> ".join(chain_apis),
+                "chain": chain_str,
                 "chain_len": len(chain_apis),
                 "non_generic": non_generic,
                 "reads": [],
                 "has_state": has_state,
                 "state_notes": list(dict.fromkeys(state_notes))[:3],
                 "overlap": overlap,
+                "matched_added": matched_added,
             }
             grouped_chains[key] = slot
         if read_txt and read_txt not in slot["reads"]:
             slot["reads"].append(read_txt)
 
-    # Deduplicate by (chain, sorted_reads) keeping highest-priority anchor
-    best_by_sig: dict[tuple, dict] = {}
+    best_by_sig: dict[tuple, tuple] = {}
     for item in grouped_chains.values():
         sig = (item["chain"], tuple(sorted(item["reads"][:3])))
         score = (
+            bool(item["matched_added"]),
             item["overlap"] > 0,
             item["in_pairs"],
             item["non_generic"] >= 2,
@@ -362,13 +492,38 @@ def extract_reverse_trajectory_facts(
         item
         for _, item in sorted(best_by_sig.values(), key=lambda x: x[0], reverse=True)
     ]
-    chain_lines = []
+
+    # Round-robin: first pick 1 best chain per distinct diff-added entry before general fill
+    chosen_chains = []
+    chosen_sigs: set[tuple] = set()
+    covered_added: set[str] = set()
     seen_consumer_counts: dict[str, int] = defaultdict(int)
-    for item in ranked_chains:
+
+    def _add_chain(item: dict) -> bool:
+        sig = (item["chain"], tuple(sorted(item["reads"][:3])))
+        if sig in chosen_sigs:
+            return False
         consumer = item["chain"].rsplit(" -> ", 1)[-1]
-        if seen_consumer_counts[consumer] >= 3:
-            continue
+        if seen_consumer_counts[consumer] >= 2:
+            return False
+        chosen_sigs.add(sig)
         seen_consumer_counts[consumer] += 1
+        chosen_chains.append(item)
+        return True
+
+    for item in ranked_chains:
+        unseen_entries = [e for e in item["matched_added"] if e not in covered_added]
+        if unseen_entries and _add_chain(item):
+            covered_added.update(unseen_entries)
+            if len(chosen_chains) >= max_chains:
+                break
+    for item in ranked_chains:
+        if len(chosen_chains) >= max_chains:
+            break
+        _add_chain(item)
+
+    chain_lines = []
+    for item in chosen_chains:
         reads_str = " | ".join(item["reads"][:3])
         state_str = (
             f" | state: {', '.join(item['state_notes'])}"
@@ -378,11 +533,8 @@ def extract_reverse_trajectory_facts(
         chain_lines.append(
             f"- [{item['anchor']}] {item['chain']} => reads: {reads_str}{state_str}"
         )
-        if len(chain_lines) >= max_chains:
-            break
 
-    # 2) JointConditions: already-jointly-observed vs split-observed gaps per API & slot
-    # Group observed terminal reads per call site
+    # --- JointConditions: single-API split-observed conditions ---
     reads_by_call: dict[tuple, set[str]] = defaultdict(set)
     for path in index.routes:
         end = path.calls[-1]
@@ -398,11 +550,9 @@ def extract_reverse_trajectory_facts(
         if _GENERIC_API_RE.match(api):
             continue
         live_calls = [c for c in calls if c in index.reverse.paths]
-        distinct_uses = {c[0] for c in live_calls}
-        if len(distinct_uses) < 2:
+        if len({c[0] for c in live_calls}) < 2:
             continue
         api_overlap = _symbol_overlap(api, touched_symbols)
-        # Inspect each input slot that actually varies across fragments
         slot_names = sorted(
             {
                 arg["slot"]
@@ -427,11 +577,9 @@ def extract_reverse_trajectory_facts(
                 joint.observe(c, fixed, val, (c, val, reads), fields=reads)
                 entries.append((c, fixed, val, reads))
 
-            distinct_vals = {e[2] for e in entries}
-            if len(distinct_vals) < 2:
+            if len({e[2] for e in entries}) < 2:
                 continue
 
-            # Record already jointly observed combinations for this API/slot
             if api_overlap > 0 or any(in_pairs(e[0][0]) for e in entries):
                 covered_pairs = sorted(
                     {f"{e[2]} -> {next(iter(e[3]), 'return')}" for e in entries if e[3]}
@@ -444,7 +592,6 @@ def extract_reverse_trajectory_facts(
                         )
                     )
 
-            # Find split-observed gaps via JointConditions.covers()
             by_val: dict[str, tuple] = {}
             for c, fixed, val, reads in entries:
                 if val not in by_val or in_pairs(c[0]):
@@ -459,7 +606,6 @@ def extract_reverse_trajectory_facts(
                     if _is_bare_var(host_val) and _is_bare_var(donor_val) and host_reads == donor_reads:
                         continue
                     if not joint.covers(host_fixed, donor_val, host_reads):
-                        # Highlight only when fixed context or reads actually differ
                         score = (
                             api_overlap > 0,
                             in_pairs(host_c[0]) and in_pairs(donor_c[0]),
@@ -477,7 +623,6 @@ def extract_reverse_trajectory_facts(
                         split_candidates.append((score, (api, slot), line))
                         break
 
-    # Pick top distinct (api, slot) split-observed gaps
     split_candidates.sort(key=lambda x: x[0], reverse=True)
     split_lines = []
     seen_api_slot = set()
@@ -490,14 +635,98 @@ def extract_reverse_trajectory_facts(
             break
 
     covered_summary.sort(key=lambda x: x[0], reverse=True)
-    covered_lines = list(dict.fromkeys(line for _, line in covered_summary))[:6]
+    covered_lines = list(dict.fromkeys(line for _, line in covered_summary))[:5]
+
+    # --- Improvement 3: Cross-Feature Co-Occurrence Gap Matrix over Diff-Touched Public Surface ---
+    # Collect diff-touched public features (CLI flags, option keys, issue-named/public symbols)
+    # that actually appear in >=1 executable U# snippet, then find pairs with EMPTY intersection.
+    feature_pool: list[tuple[str, bool]] = []
+    seen_stems: set[str] = set()
+    for tok in added_entries[:40]:
+        stem = _feature_stem(tok)
+        if stem not in seen_stems and entry_frags.get(tok):
+            seen_stems.add(stem)
+            feature_pool.append((tok, True))
+    extra_feats = []
+    for tok in touched_symbols:
+        if len(tok) < 5 or tok.startswith("_") or tok.endswith(("Error", "Exception", "Warning")):
+            continue
+        if not ("_" in tok or any(c.isupper() for c in tok[1:])):
+            continue
+        stem = _feature_stem(tok)
+        if stem in seen_stems or stem in _STOPWORDS:
+            continue
+        matched = {
+            label
+            for label, use in exec_uses.items()
+            if _token_in_text(tok, use.get("text", ""))
+            and not re.search(rf"\bimport\s+{re.escape(tok)}\b", use.get("text", ""))
+        }
+        if 1 <= len(matched) <= max(1, int(len(exec_uses) * 0.55)):
+            in_p = sum(1 for u in matched if in_pairs(u))
+            extra_feats.append(((in_p > 0, in_p, len(matched)), tok, stem, matched))
+    extra_feats.sort(key=lambda x: x[0], reverse=True)
+    for _, tok, stem, matched in extra_feats:
+        if stem in seen_stems:
+            continue
+        seen_stems.add(stem)
+        entry_frags[tok] = matched
+        feature_pool.append((tok, False))
+        if len(feature_pool) >= 28:
+            break
+
+    cooccur_candidates = []
+    for i, (f1, add1) in enumerate(feature_pool):
+        s1 = entry_frags[f1]
+        for f2, add2 in feature_pool[i + 1 :]:
+            s2 = entry_frags[f2]
+            if s1 & s2:
+                continue  # Already jointly exercised in at least one trajectory snippet!
+            # Avoid near-substring aliases (e.g., flatten and flatten_rename)
+            st1, st2 = _feature_stem(f1), _feature_stem(f2)
+            if st1 in st2 or st2 in st1:
+                continue
+            p1 = [aliases[u] for u in sorted(s1) if in_pairs(u)]
+            p2 = [aliases[u] for u in sorted(s2) if in_pairs(u)]
+            rep1 = (p1[0] if p1 else aliases[next(iter(sorted(s1)))])
+            rep2 = (p2[0] if p2 else aliases[next(iter(sorted(s2)))])
+            score = (
+                bool(p1) and bool(p2),
+                add1 and add2,
+                add1 or add2,
+                (f1.startswith("--") or "_" in f1 or any(c.isupper() for c in f1[1:]))
+                and (f2.startswith("--") or "_" in f2 or any(c.isupper() for c in f2[1:])),
+                -min(len(s1), len(s2)),
+            )
+            cooccur_candidates.append(
+                (
+                    score,
+                    f1,
+                    f2,
+                    f"- `{f1}` (in {rep1}) × `{f2}` (in {rep2}): each tested in trajectory, NEVER jointly exercised in the same snippet",
+                )
+            )
+
+    cooccur_candidates.sort(key=lambda x: x[0], reverse=True)
+    cooccur_lines = []
+    used_counts: dict[str, int] = defaultdict(int)
+    for _, f1, f2, line in cooccur_candidates:
+        if used_counts[f1] >= 2 or used_counts[f2] >= 2:
+            continue
+        used_counts[f1] += 1
+        used_counts[f2] += 1
+        cooccur_lines.append(line)
+        if len(cooccur_lines) >= max_cooccur:
+            break
 
     return {
         "n_uses": len(index.uses),
         "n_calls": len(index.calls),
         "n_routes": len(index.routes),
+        "unexercised": sparse_entries,
         "chains": chain_lines,
         "splits": split_lines,
+        "cooccur": cooccur_lines,
         "covered": covered_lines,
     }
 
@@ -508,18 +737,25 @@ def build_reverse_facts_packet(
     obs: dict,
     pairs: list[dict] | None = None,
     *,
-    max_chains: int = 8,
-    max_splits: int = 6,
+    issue_text: str = "",
+    max_chains: int = 7,
+    max_splits: int = 5,
+    max_cooccur: int = 5,
 ) -> dict:
-    """Build the complete Reverse Behavioral Facts packet (0 LLM calls)."""
-    patch_info = extract_patch_decisions(submitted_patch, max_chars=2000)
+    """Build the complete Reverse Behavioral Facts v2 packet (0 LLM calls)."""
+    effective_issue = issue_text or (catalog_args[4] if len(catalog_args) > 4 else "")
+    patch_info = extract_patch_decisions(
+        submitted_patch, issue_text=effective_issue, max_chars=1700
+    )
     traj_info = extract_reverse_trajectory_facts(
         catalog_args,
         obs,
         patch_info["touched_symbols"],
+        patch_info["added_entries"],
         pairs=pairs,
         max_chains=max_chains,
         max_splits=max_splits,
+        max_cooccur=max_cooccur,
     )
     sections = []
     if patch_info["text"]:
@@ -527,9 +763,19 @@ def build_reverse_facts_packet(
             "PATCH-SIDE DECISIONS, DEFAULTS & EARLY EXITS (static diff analysis)\n"
             + patch_info["text"]
         )
+    if traj_info["unexercised"]:
+        sections.append(
+            "DIFF-ADDED PUBLIC ENTRIES/FLAGS WITH ZERO OR RARE TRAJECTORY RUNS (blind spots)\n- "
+            + ", ".join(traj_info["unexercised"])
+        )
+    if traj_info["cooccur"]:
+        sections.append(
+            "CROSS-FEATURE CO-OCCURRENCE GAPS (diff-touched public features tested separately, NEVER together)\n"
+            + "\n".join(traj_info["cooccur"])
+        )
     if traj_info["chains"]:
         sections.append(
-            "TRAJECTORY REVERSE CONSUMPTION CHAINS (diff-anchored, multi-consumer reads preserved)\n"
+            "TRAJECTORY REVERSE CONSUMPTION CHAINS (diff-anchored round-robin, multi-consumer reads preserved)\n"
             + "\n".join(traj_info["chains"])
         )
     if traj_info["splits"]:
@@ -547,6 +793,8 @@ def build_reverse_facts_packet(
         "n_touched_symbols": len(patch_info["touched_symbols"]),
         "n_uses": traj_info["n_uses"],
         "n_routes": traj_info["n_routes"],
+        "n_unexercised": len(traj_info["unexercised"]),
+        "n_cooccur": len(traj_info["cooccur"]),
         "n_chains": len(traj_info["chains"]),
         "n_splits": len(traj_info["splits"]),
         "text": "\n\n".join(sections),

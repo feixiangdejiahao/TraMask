@@ -46,6 +46,7 @@ from experiments.behavioral_masking.ecgc_joint_20261216.materials import (
 )
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
     build_reverse_facts_packet,
+    compact_diff_for_planner,
 )
 from research.v6_host_graft_20261206.case_inputs import (
     ROOT,
@@ -56,20 +57,19 @@ from research.v6_host_graft_20261206.case_inputs import (
 from research.v6_host_graft_20261206.evaluation import strip_epoch_ms
 from research.v6_host_graft_20261206.exp_runtime import run_in_slot
 
-# Pre-registered 8 stratified dev cases (4 G06 misses + 4 G06 hits; 3 Py, 2 JS, 3 TS)
+# Pre-registered 8 and 16 stratified dev cases (50% G06 misses + 50% G06 hits; Py/JS/TS)
 DEV8 = ["S032", "S038", "S040", "S070", "S006", "S007", "S029", "S042"]
+DEV16 = DEV8 + ["S041", "S043", "S051", "S064", "S004", "S015", "S046", "S082"]
 CHECKS_DIR = ROOT / "results/behavioral_masking/20261213_history_n37_r01"
 
 
 def _build_reverse_planner_prompt(task: dict, evidence: dict, reverse_facts_text: str) -> tuple[str, str]:
-    """Same MINIMAL_DESIGN prompt & intact materials as control, swapping STATIC LOCATIONS for REVERSE BEHAVIORAL FACTS."""
+    """Same MINIMAL_DESIGN prompt & intact materials as control, pairing compact diff with REVERSE BEHAVIORAL FACTS."""
     count = 10 - len(evidence["changes"])
     instruction = grounded.MINIMAL_DESIGN + f" Return exactly {count} new experiments in priority order."
     request = "PUBLIC REQUEST\n" + task["issue"]
-    change = "\n".join(
-        diff for _, diff in split_prod_patch_by_file(task["submitted_patch"])
-    )
-    parts = [request, "SUBMITTED IMPLEMENTATION\n" + change]
+    change = compact_diff_for_planner(task["submitted_patch"], max_chars=9000)
+    parts = [request, "SUBMITTED IMPLEMENTATION (compacted)\n" + change]
     if evidence["check_blocks"]:
         parts.append(
             "PRIOR CHECK EDITS (optional, batch status does not prove this call)\n"
@@ -112,6 +112,7 @@ def _sum_usage(paths: list[Path]) -> dict:
 
 def run_arm(
     arm: str,
+    cohort: list[str],
     out_root: Path,
     tasks: dict,
     pairs: dict,
@@ -132,7 +133,7 @@ def run_arm(
     eval_dir.mkdir(parents=True, exist_ok=True)
 
     docker_sem = threading.Semaphore(10)
-    llm_sem = threading.Semaphore(16)
+    llm_sem = threading.Semaphore(10)
     t_arm_start = time.monotonic()
 
     # Step 1: Planning (1 LLM call per case)
@@ -173,12 +174,12 @@ def run_arm(
         return sid, sel, dt
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for sid, sel, dt in pool.map(plan_one, DEV8):
+        for sid, sel, dt in pool.map(plan_one, cohort):
             selections[sid] = sel
             plan_times[sid] = dt
 
     # Step 2: Prepare writer contexts (BaseRepoReader)
-    checks_map = {sid: pair_writer_evidence(base_evidences[sid]) for sid in DEV8}
+    checks_map = {sid: pair_writer_evidence(base_evidences[sid]) for sid in cohort}
     contexts = {}
 
     def build_ctx(sid: str):
@@ -208,11 +209,11 @@ def run_arm(
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for sid, ctx in pool.map(build_ctx, DEV8):
+        for sid, ctx in pool.map(build_ctx, cohort):
             contexts[sid] = ctx
 
     # Step 3: Per-slot Writers + Real Docker D0 Execution
-    portfolios = {sid: {} for sid in DEV8}
+    portfolios = {sid: {} for sid in cohort}
 
     def chat_guarded(messages, tools, directory, tag):
         with llm_sem:
@@ -305,10 +306,10 @@ def run_arm(
         return sid, item["rank"], admitted, stats
 
     slot_jobs = [
-        (sid, item) for sid in DEV8 for item in selections[sid][:10]
+        (sid, item) for sid in cohort for item in selections[sid][:10]
     ]
     done_cnt = 0
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=10) as pool:
         futs = [pool.submit(construct_slot, sid, item) for sid, item in slot_jobs]
         for fut in as_completed(futs):
             sid, rank, admitted, stats = fut.result()
@@ -321,7 +322,7 @@ def run_arm(
                 )
 
     # Freeze per-case portfolios
-    for sid in DEV8:
+    for sid in cohort:
         probes = []
         for rank in sorted(portfolios[sid]):
             probes.extend(portfolios[sid][rank][0])
@@ -335,11 +336,11 @@ def run_arm(
         )
 
     t_freeze = round(time.monotonic() - t_arm_start, 2)
-    print(f"[{arm}] frozen all 8 cases in {t_freeze}s; starting D/R replay...", flush=True)
+    print(f"[{arm}] frozen all {len(cohort)} cases in {t_freeze}s; starting D/R replay...", flush=True)
 
     # Step 4: Isolated Delivered (D) + Reference (R) Docker Replay
     replay_jobs = []
-    for sid in DEV8:
+    for sid in cohort:
         root = gen_dir / "cases" / sid
         probes = read_json(root / "frozen.json")["probes"]
         out_case = eval_dir / "cases" / sid
@@ -357,12 +358,12 @@ def run_arm(
             replay_rows.append(fut.result())
 
     t_total = round(time.monotonic() - t_arm_start, 2)
-    replay_rows.sort(key=lambda r: (DEV8.index(r["case"]), r["construct_rank"]))
+    replay_rows.sort(key=lambda r: (cohort.index(r["case"]), r["construct_rank"]))
     write_json(eval_dir / "replay_summary.json", replay_rows)
 
     # Step 5: Exact Token & Per-Case Metrics
     case_stats = []
-    for sid in DEV8:
+    for sid in cohort:
         plan_usage = _sum_usage([plan_dir / "cases" / sid / "design" / "response.json"])
         writer_resps = sorted(
             (gen_dir / "cases" / sid / "agentic_construct" / "exec").glob(
@@ -399,7 +400,7 @@ def run_arm(
 
     # Write human-auditable D-vs-R diff pack for strict same-cause adjudication
     pack_lines = [f"# {arm} — D-vs-R Diff Adjudication Pack\n"]
-    for sid in DEV8:
+    for sid in cohort:
         sub_rows = [r for r in replay_rows if r["case"] == sid and r["obs_diff_deliv_vs_ref"]]
         sel_by_rank = {s["rank"]: s for s in selections[sid]}
         pack_lines.append(f"## {sid} ({len(sub_rows)} D!=R probes)\n")
@@ -422,7 +423,7 @@ def run_arm(
 
     summary = {
         "arm": arm,
-        "cases": len(DEV8),
+        "cases": len(cohort),
         "freeze_wall_sec": t_freeze,
         "total_wall_sec": t_total,
         "admitted_total": sum(c["admitted"] for c in case_stats),
@@ -442,47 +443,53 @@ def run_arm(
 
 def main():
     out_root = Path(sys.argv[1])
+    cohort_name = sys.argv[2] if len(sys.argv) > 2 else "dev8"
+    cohort = DEV16 if cohort_name == "dev16" else DEV8
     out_root.mkdir(parents=True, exist_ok=True)
-    print("Loading blind inputs and evaluation contexts for DEV8...", flush=True)
+    print(f"Loading blind inputs and evaluation contexts for {cohort_name} ({len(cohort)} cases)...", flush=True)
     with BaseRepoReader() as reader:
-        tasks, pairs, delivered, bases = load_blind_case_inputs(DEV8, repo_reader=reader)
+        tasks, pairs, delivered, bases = load_blind_case_inputs(cohort, repo_reader=reader)
         history, _ = load_evaluation_context()
         eval_slots = {
             sid: {side: slot_for(sid, side, history) for side in ("delivered", "reference")}
-            for sid in DEV8
+            for sid in cohort
         }
         paths = {
             sid: reader.paths_at(
                 image_id=bases[sid]["__base_slot__"]["checkpoint"]["image_id"],
                 head=bases[sid]["__base_slot__"]["checkpoint"]["head"],
             )
-            for sid in DEV8
+            for sid in cohort
         }
 
-        print("Preparing base grounded evidence + pure-program Reverse Behavioral Facts...", flush=True)
+        print("Preparing base grounded evidence + pure-program Reverse Behavioral Facts v2...", flush=True)
         base_evidences = {}
         reverse_packets = {}
-        for sid in DEV8:
+        for sid in cohort:
             ev = grounded_inputs(sid, pairs[sid], "grounded_minimal", CHECKS_DIR)
             base_evidences[sid] = ev
             t0 = time.monotonic()
             args, _, obs = catalog_inputs(sid, False)
             pkt = build_reverse_facts_packet(
-                tasks[sid]["submitted_patch"], args, obs, pairs=ev["pairs"]
+                tasks[sid]["submitted_patch"],
+                args,
+                obs,
+                pairs=ev["pairs"],
+                issue_text=tasks[sid]["issue"],
             )
             pkt["extract_sec"] = round(time.monotonic() - t0, 3)
             reverse_packets[sid] = pkt
             print(
-                f"  {sid}: extract={pkt['extract_sec']:.2f}s chains={pkt['n_chains']} splits={pkt['n_splits']} chars={len(pkt['text'])}",
+                f"  {sid}: extract={pkt['extract_sec']:.2f}s unex={pkt['n_unexercised']} cooc={pkt['n_cooccur']} chains={pkt['n_chains']} splits={pkt['n_splits']} chars={len(pkt['text'])}",
                 flush=True,
             )
 
         res_a = run_arm(
-            "control", out_root, tasks, pairs, delivered, bases, paths,
+            "control", cohort, out_root, tasks, pairs, delivered, bases, paths,
             eval_slots, base_evidences, reverse_packets, reader,
         )
         res_b = run_arm(
-            "reverse_facts", out_root, tasks, pairs, delivered, bases, paths,
+            "reverse_facts", cohort, out_root, tasks, pairs, delivered, bases, paths,
             eval_slots, base_evidences, reverse_packets, reader,
         )
 
@@ -494,12 +501,12 @@ def main():
         w.writeheader()
         w.writerows(rows)
 
-    print("\n=== DEV 8 END-TO-END ABLATION SUMMARY ===")
+    print(f"\n=== {cohort_name.upper()} END-TO-END ABLATION SUMMARY ===")
     for arm in ("control", "reverse_facts"):
         s = combined[arm]
         print(
-            f"{arm:14s}: admitted={s['admitted_total']}/80  D!=R cases={s['cases_with_dr_diff']}/8 "
-            f"(stable={s['cases_with_stable_dr_diff']}/8)  plan_tok={s['plan_tokens']:,} "
+            f"{arm:14s}: admitted={s['admitted_total']}/{len(cohort)*10}  D!=R cases={s['cases_with_dr_diff']}/{len(cohort)} "
+            f"(stable={s['cases_with_stable_dr_diff']}/{len(cohort)})  plan_tok={s['plan_tokens']:,} "
             f"(reas={s['plan_reasoning']:,})  total_tok={s['total_tokens']:,} "
             f"(reas={s['total_reasoning']:,})  freeze={s['freeze_wall_sec']}s"
         )
