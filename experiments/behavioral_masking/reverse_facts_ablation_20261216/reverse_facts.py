@@ -19,6 +19,7 @@ from collections import defaultdict
 import re
 
 from eviweave.agentic_construct import split_prod_patch_by_file
+from eviweave.contrast_design import evidence_relevance
 from eviweave.observation_gaps import HOSTS
 from eviweave.observation_search import JointConditions, projection_name
 from eviweave.path_selection import Uses, syntax_key
@@ -26,10 +27,17 @@ from eviweave.path_selection import Uses, syntax_key
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 _MEMBER_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]{1,})")
 _CLI_FLAG_RE = re.compile(r"['\"](--[a-z][a-z0-9-]{2,})['\"]")
-_OPTION_KEY_RE = re.compile(
-    r"(?:['\"]([a-zA-Z][a-zA-Z0-9_-]{3,})['\"]\s*:|\b([a-z][a-zA-Z0-9_]{3,})\s*\?:)"
-)
+_KW_PARAM_RE = re.compile(r"\b([a-z][a-zA-Z0-9_]{3,})\s*=(?!=)")
+_OBJ_KEY_RE = re.compile(r"(?:['\"]([a-zA-Z][a-zA-Z0-9_-]{3,})['\"]|\b([a-z][a-zA-Z0-9_]{3,}))\s*:")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@\s*(.*)$")
+_CALLABLE_DEF_RE = re.compile(
+    r"^(\s*)(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
+    r"(?:def|function|func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"
+)
+_TYPE_DEF_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?"
+    r"(?:class|interface|type|struct|impl|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
 _DEF_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?"
     r"(?:def|function|func|fn|class|interface|type|struct|impl)\s+([A-Za-z_][A-Za-z0-9_]*)"
@@ -38,6 +46,32 @@ _METHOD_RE = re.compile(
     r"^\s*(?:public|private|protected|static|async|readonly|override|\s)*"
     r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?::[^{=]+)?\{"
 )
+
+# Root Cause 2 + Root Cause 4 fix: general priority & single-contrast conciseness rule.
+REVERSE_PRIORITY_ADDENDUM = (
+    "\n\nSlot priority: allocate the earliest slots first to (1) any concrete tension or "
+    "contradiction between an observed trajectory check/early-exit and the public request, "
+    "(2) diff-added CLI flags, options, or public entries with zero/rare trajectory runs, and "
+    "(3) cross-feature co-occurrence or split-observed gaps. Use remaining slots for routine "
+    "clause coverage. Never drop an identified concrete tension to cover a low-risk routine clause. "
+    "Keep each slot to ONE single minimal contrast (~60 words); do not pack multiple sub-scenarios "
+    "into one slot."
+)
+DEV_PAIR_ANCHOR_ADDENDUM = (
+    " Cite at least one closest P# in pairs whenever any P# shares imports/setup, "
+    "even when testing an unexercised feature."
+)
+
+
+def ensure_setup_pair_fallback(item: dict, evidence: dict) -> dict:
+    """RC4 fix: when a slot leaves pairs empty, attach the single nearest P# as a setup/import template."""
+    if item.get("pair_ranks") or not evidence.get("pairs"):
+        return item
+    question = "\n".join(str(item.get(k, "")) for k in ("contrast", "change", "read"))
+    bodies = [p["A"]["text"] + "\n" + p["B"]["text"] for p in evidence["pairs"]]
+    score = evidence_relevance(question, bodies)
+    best = evidence["pairs"][max(range(len(bodies)), key=lambda i: score(bodies[i]))]
+    return dict(item, pair_ranks=[best["rank"]])
 _EARLY_EXIT_RE = re.compile(
     r"\b(?:return|throw|raise|continue|break|panic!)\b|Err\("
 )
@@ -59,11 +93,17 @@ _GENERIC_API_RE = re.compile(
     r"fmt\.\w+|reflect\.\w+|strings\.\w+|bytes\.\w+|context\.\w+|testing\.\w+|t\.\w+|"
     r"std::\w+)$"
 )
-_BOILERPLATE_ERR_RE = re.compile(r"^if\s+err\s*!=\s*nil\b")
+_BOILERPLATE_GUARD_RE = re.compile(
+    r"^(?:if\s+err\s*!=\s*nil\b"
+    r"|if\s+(?:not\s+)?isinstance\s*\("
+    r"|if\s+[A-Za-z_][A-Za-z0-9_.]*\s+(?:is|is\s+not|==|!=)\s+(?:None|null|undefined|nil)\b"
+    r"|if\s+typeof\s+[A-Za-z_][A-Za-z0-9_.]*\s*[!=]==)",
+)
 _BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BOOL_OR_NULL = {"true", "false", "none", "null", "undefined", "nil"}
-_TEST_PATH_RE = re.compile(
-    r"(?:^|/)(?:__tests__|tests?|spec|specs|testdata|fixtures?)(?:/|$)"
+_NON_PROD_PATH_RE = re.compile(
+    r"(?:^|/)(?:__tests__|tests?|spec|specs|testdata|fixtures?"
+    r"|docs?|docs_src|examples?|samples?|demos?|benchmarks?)(?:/|$)"
     r"|(?:_test\.go|\.test\.[^/]+|\.spec\.[^/]+|test_[^/]+\.py)$",
     re.IGNORECASE,
 )
@@ -100,7 +140,7 @@ def _clean_line(text: str, limit: int = 120) -> str:
 
 
 def _is_prod_code_path(path: str) -> bool:
-    if _TEST_PATH_RE.search(path):
+    if _NON_PROD_PATH_RE.search(path):
         return False
     dot = path.rfind(".")
     return dot != -1 and path[dot:].lower() in _CODE_EXTS
@@ -128,12 +168,117 @@ def _split_diff_files(patch_text: str) -> list[tuple[str, str]]:
     return out
 
 
-def compact_diff_for_planner(submitted_patch: str, *, max_chars: int = 9000) -> str:
-    """Trim pure-comment/import boilerplate from production diff when paired with decision skeleton."""
+def _waterfill_budgets(lengths: list[int], total_budget: int) -> list[int]:
+    """Allocate `total_budget` fairly across items; small items keep 100%, surplus flows to larger items."""
+    n = len(lengths)
+    if n == 0:
+        return []
+    budgets = [0] * n
+    order = sorted(range(n), key=lambda i: lengths[i])
+    rem = max(total_budget, 0)
+    for pos, idx in enumerate(order):
+        left = n - pos
+        fair = rem // left
+        if lengths[idx] <= fair:
+            budgets[idx] = lengths[idx]
+            rem -= lengths[idx]
+        else:
+            extra = rem % left
+            for k, rem_idx in enumerate(order[pos:]):
+                budgets[rem_idx] = fair + (1 if k < extra else 0)
+            break
+    return budgets
+
+
+def _is_priority_diff_line(line: str) -> bool:
+    body = line[1:] if line.startswith(("+", "-", " ")) else line
+    return bool(
+        _CALLABLE_DEF_RE.match(body)
+        or _METHOD_RE.match(body)
+        or _DEFAULT_PARAM_RE.search(body)
+        or _BRANCH_RE.search(body)
+        or _EARLY_EXIT_RE.search(body)
+        or _CLI_FLAG_RE.search(body)
+    )
+
+
+def _compact_single_file(lines: list[str], budget: int) -> str:
+    """Fit one cleaned file diff into `budget`: drop unchanged context first, then water-fill hunks."""
+    full = "\n".join(lines)
+    if len(full) <= budget:
+        return full
+
+    header: list[str] = []
+    hunks: list[list[str]] = []
+    for line in lines:
+        if line.startswith("@@"):
+            hunks.append([line])
+        elif hunks:
+            hunks[-1].append(line)
+        else:
+            header.append(line)
+
+    # Step 1: drop pure unchanged context lines (" "), preserving all hunk headers and +/- changes.
+    changed_hunks = [
+        [h[0]] + [ln for ln in h[1:] if ln.startswith(("+", "-"))]
+        for h in hunks
+    ]
+    changed_hunks = [h for h in changed_hunks if len(h) > 1]
+    if not changed_hunks:
+        changed_hunks = hunks
+    changed_text = "\n".join(header + [ln for h in changed_hunks for ln in h])
+    if len(changed_text) <= budget:
+        return changed_text
+
+    # Step 2: water-fill budget across all hunks in the file, prioritizing decision/signature lines.
+    short_hdr = [ln for ln in header if ln.startswith(("diff --git", "+++"))] or header[:1]
+    hdr_text = "\n".join(short_hdr)
+    if not changed_hunks or len(hdr_text) + 16 >= budget:
+        return hdr_text[:budget]
+
+    sep_cost = len(changed_hunks)  # 1 newline before each hunk
+    hunk_total = max(budget - len(hdr_text) - sep_cost, 0)
+    h_lens = [len("\n".join(h)) for h in changed_hunks]
+    h_budgets = _waterfill_budgets(h_lens, hunk_total)
+
+    kept_blocks = [hdr_text]
+    for h, hb in zip(changed_hunks, h_budgets):
+        h_text = "\n".join(h)
+        if len(h_text) <= hb:
+            kept_blocks.append(h_text)
+            continue
+        at_line = h[0]
+        if len(at_line) >= hb:
+            kept_blocks.append(at_line[:hb])
+            continue
+        body_lines = h[1:]
+        marker = "  [...]"
+        rem = hb - len(at_line) - len(marker) - 1
+        ranked = sorted(
+            range(len(body_lines)),
+            key=lambda idx: (0 if _is_priority_diff_line(body_lines[idx]) else 1, idx),
+        )
+        chosen_idx: list[int] = []
+        used = 0
+        for idx in ranked:
+            cost = len(body_lines[idx]) + 1
+            if used + cost <= rem:
+                chosen_idx.append(idx)
+                used += cost
+        chosen_idx.sort()
+        block_lines = [at_line] + [body_lines[i] for i in chosen_idx]
+        if len(chosen_idx) < len(body_lines):
+            block_lines.append(marker)
+        kept_blocks.append("\n".join(block_lines))
+    return "\n".join(kept_blocks)
+
+
+def compact_diff_for_planner(submitted_patch: str, *, max_chars: int = 24000) -> str:
+    """Compact production diff fairly across ALL modified files without prefix-truncating tail files."""
     prod_files = _split_diff_files(submitted_patch)
     if not prod_files:
         return submitted_patch[:max_chars]
-    out_files = []
+    file_lines: list[list[str]] = []
     for rel_path, diff_text in prod_files:
         kept = []
         for line in diff_text.splitlines():
@@ -151,11 +296,21 @@ def compact_diff_for_planner(submitted_patch: str, *, max_chars: int = 9000) -> 
                 continue
             kept.append(line)
         if len(kept) > 2:
-            out_files.append("\n".join(kept))
-    joined = "\n\n".join(out_files)
-    if len(joined) > max_chars:
-        joined = joined[: max_chars - 24].rsplit("\n", 1)[0] + "\n[...diff compacted...]"
-    return joined
+            file_lines.append(kept)
+    if not file_lines:
+        return submitted_patch[:max_chars]
+
+    lengths = [len("\n".join(fl)) for fl in file_lines]
+    sep_cost = 2 * (len(file_lines) - 1)
+    if sum(lengths) + sep_cost <= max_chars:
+        return "\n\n".join("\n".join(fl) for fl in file_lines)
+
+    avail = max(max_chars - sep_cost, len(file_lines) * 120)
+    budgets = _waterfill_budgets(lengths, avail)
+    compacted = [
+        _compact_single_file(fl, b) for fl, b in zip(file_lines, budgets)
+    ]
+    return "\n\n".join(compacted)
 
 
 def extract_patch_decisions(
@@ -169,18 +324,18 @@ def extract_patch_decisions(
     issue_tokens = {
         t.lower() for t in _IDENT_RE.findall(issue_text) if t.lower() not in _STOPWORDS
     } | {f.lower() for f in re.findall(r"--[a-z][a-z0-9-]{2,}", issue_text)}
-    file_entries: list[str] = []
+    per_file_entries: list[tuple[str, list[str]]] = []
 
-    def _record_public(token: str, *, force: bool = False):
+    def _record_public(token: str, *, kind: str = "entry"):
         tok = token.strip()
         if not tok or tok.startswith("_"):
             return
         low = tok.lower()
         if low in _STOPWORDS or len(tok) < 4:
             return
-        if tok.endswith(("Error", "Exception", "Warning")):
+        if tok.endswith(("Error", "Exception", "Warning", "State", "Context", "Record", "Schema", "Helper", "Props", "Info", "Config", "Options", "Result", "Delta", "Map", "Tracker")):
             return
-        if not force and issue_tokens and low not in issue_tokens:
+        if kind == "fn" and tok[0].isupper() and not any(c.islower() for c in tok[1:]):
             return
         if low not in seen_pub:
             seen_pub.add(low)
@@ -189,13 +344,15 @@ def extract_patch_decisions(
     for rel_path, diff_text in prod_files:
         cur_line = 0
         cur_fn = ""
-        entries: list[tuple[int, str]] = []
+        in_type_block = False
+        entries: list[tuple[int, str, str]] = []
         seen_lines: set[str] = set()
         raw_lines = diff_text.splitlines()
         for i, line in enumerate(raw_lines):
             m = _HUNK_RE.match(line)
             if m:
                 cur_line = int(m.group(1))
+                in_type_block = False
                 header_ctx = m.group(2).strip()
                 if header_ctx:
                     cur_fn = _clean_line(header_ctx, 70)
@@ -228,31 +385,57 @@ def extract_patch_decisions(
 
             if is_added:
                 for flag in _CLI_FLAG_RE.findall(body):
-                    _record_public(flag, force=True)
-                for g1, g2 in _OPTION_KEY_RE.findall(body):
-                    _record_public(g1 or g2, force=True)
-                for tok in _IDENT_RE.findall(stripped):
-                    if tok.lower() in issue_tokens:
-                        _record_public(tok, force=True)
+                    _record_public(flag, kind="flag")
 
-            dm = _DEF_RE.match(body) or _METHOD_RE.match(body)
+            # Track pure type/interface/struct declarations separately (never treat as unexercised callables)
+            tm = _TYPE_DEF_RE.match(body)
+            if tm:
+                cur_fn = tm.group(1)
+                in_type_block = bool(re.search(r"\b(?:interface|type|struct)\b", body))
+                if cur_fn.lower() not in _STOPWORDS:
+                    touched_symbols.add(cur_fn)
+                continue
+
+            if stripped == "}":
+                in_type_block = False
+
+            cm = _CALLABLE_DEF_RE.match(body)
+            dm = cm or _METHOD_RE.match(body)
             if dm:
-                cur_fn = dm.group(1)
+                in_type_block = False
+                if cm:
+                    indent, cur_fn, params = cm.group(1), cm.group(2), cm.group(3)
+                else:
+                    indent, cur_fn, params = "  ", dm.group(1), dm.group(2)
                 if cur_fn.lower() not in _STOPWORDS:
                     touched_symbols.add(cur_fn)
                 if is_added:
-                    is_exported = bool(
+                    is_exported_fn = bool(
                         re.match(r"^\s*(?:export\s+|pub(?:\([^)]*\))?\s+)", body)
+                        or (rel_path.endswith(".py") and indent == "" and not cur_fn.startswith("_"))
+                        or (rel_path.endswith(".go") and cur_fn[0].isupper())
                     )
-                    _record_public(cur_fn, force=is_exported)
+                    if is_exported_fn and (not issue_tokens or cur_fn.lower() in issue_tokens or rel_path.endswith((".go", ".rs"))):
+                        _record_public(cur_fn, kind="fn")
+                    for kw in _KW_PARAM_RE.findall(params):
+                        _record_public(kw, kind="opt")
                 if is_added or _DEFAULT_PARAM_RE.search(body):
                     tag = "sig+default" if _DEFAULT_PARAM_RE.search(body) else "sig"
                     cond_key = f"def|{cur_fn}"
                     item = f"  L{line_no} [{tag}] {_clean_line(body)}"
                     if cond_key not in seen_lines:
                         seen_lines.add(cond_key)
-                        entries.append((0 if "default" in tag else 2, item))
+                        entries.append((0 if "default" in tag else 2, cur_fn, item))
                 continue
+
+            # Extract option/config keys only from non-type-block option/kwarg usages or option literals
+            if is_added and not in_type_block and not stripped.startswith(("private ", "protected ", "readonly ")):
+                for g1, g2 in _OBJ_KEY_RE.findall(body):
+                    opt = g1 or g2
+                    if opt and (opt.lower() in issue_tokens or "_" in opt or any(c.isupper() for c in opt[1:])):
+                        # Skip return/dict construction of internal state fields unless named in issue
+                        if opt.lower() in issue_tokens:
+                            _record_public(opt, kind="opt")
 
             if not is_added:
                 continue
@@ -272,32 +455,70 @@ def extract_patch_decisions(
                 item = f"  L{line_no} [early-exit{ctx_tag}] {_clean_line(body, 95)}{suffix}"
                 if cond_key not in seen_lines:
                     seen_lines.add(cond_key)
-                    prio = 2 if _BOILERPLATE_ERR_RE.match(stripped) else 0
-                    entries.append((prio, item))
+                    prio = 3 if _BOILERPLATE_GUARD_RE.match(stripped) else 0
+                    entries.append((prio, cur_fn, item))
             elif is_branch:
                 ctx_tag = f" in {cur_fn}" if cur_fn else ""
                 cond_key = f"{cur_fn}|{_clean_line(body, 105)}"
                 item = f"  L{line_no} [branch{ctx_tag}] {_clean_line(body, 105)}"
                 if cond_key not in seen_lines:
                     seen_lines.add(cond_key)
-                    prio = 3 if _BOILERPLATE_ERR_RE.match(stripped) else 1
-                    entries.append((prio, item))
+                    prio = 3 if _BOILERPLATE_GUARD_RE.match(stripped) else 1
+                    entries.append((prio, cur_fn, item))
             elif has_exit and ("return " in stripped or "throw " in stripped or "raise " in stripped):
                 ctx_tag = f" in {cur_fn}" if cur_fn else ""
                 cond_key = f"{cur_fn}|{_clean_line(body, 105)}"
                 item = f"  L{line_no} [exit{ctx_tag}] {_clean_line(body, 105)}"
                 if cond_key not in seen_lines:
                     seen_lines.add(cond_key)
-                    entries.append((3, item))
+                    entries.append((3, cur_fn, item))
 
         if entries:
-            entries.sort(key=lambda pair: pair[0])
-            top = [text for _, text in entries[:6]]
-            file_entries.append(f"- {rel_path}\n" + "\n".join(top))
+            # RC6 fix: round-robin across functions in this file so one helper's
+            # defensive guards never monopolize all 6 decision slots.
+            by_fn: dict[str, list[tuple[int, str]]] = defaultdict(list)
+            for prio, fn_name, text in entries:
+                by_fn[fn_name].append((prio, text))
+            fn_buckets = []
+            for fn_items in by_fn.values():
+                fn_items.sort(key=lambda pair: pair[0])
+                fn_buckets.append(fn_items)
+            fn_buckets.sort(key=lambda b: b[0][0])
+            top: list[str] = []
+            for depth in range(6):
+                for bucket in fn_buckets:
+                    if depth < len(bucket):
+                        top.append(bucket[depth][1])
+                        if len(top) >= 6:
+                            break
+                if len(top) >= 6:
+                    break
+            per_file_entries.append((rel_path, top))
 
-    rendered = "\n".join(file_entries)
-    if len(rendered) > max_chars:
-        rendered = rendered[: max_chars - 20].rsplit("\n", 1)[0] + "\n  [...]"
+    # Round-robin across ALL modified files so tail files never get prefix-truncated out.
+    chosen: list[list[str]] = [[] for _ in per_file_entries]
+    used_chars = 0
+    for depth in range(6):
+        progressed = False
+        for idx, (rel_path, items) in enumerate(per_file_entries):
+            if depth >= len(items):
+                continue
+            line = items[depth]
+            added_cost = len(line) + 1
+            if not chosen[idx]:
+                added_cost += len(rel_path) + 3
+            if used_chars + added_cost <= max_chars:
+                chosen[idx].append(line)
+                used_chars += added_cost
+                progressed = True
+        if not progressed:
+            break
+    file_blocks = [
+        f"- {rel_path}\n" + "\n".join(lines)
+        for (rel_path, _), lines in zip(per_file_entries, chosen)
+        if lines
+    ]
+    rendered = "\n".join(file_blocks)
     return {
         "prod_files": [p for p, _ in prod_files],
         "touched_symbols": touched_symbols,
@@ -637,59 +858,89 @@ def extract_reverse_trajectory_facts(
     covered_summary.sort(key=lambda x: x[0], reverse=True)
     covered_lines = list(dict.fromkeys(line for _, line in covered_summary))[:5]
 
-    # --- Improvement 3: Cross-Feature Co-Occurrence Gap Matrix over Diff-Touched Public Surface ---
-    # Collect diff-touched public features (CLI flags, option keys, issue-named/public symbols)
-    # that actually appear in >=1 executable U# snippet, then find pairs with EMPTY intersection.
-    feature_pool: list[tuple[str, bool]] = []
-    seen_stems: set[str] = set()
-    for tok in added_entries[:40]:
+    # --- Improvement 3 (Root Cause 3 fix): AST-Level Cross-Feature Co-Occurrence Gap Matrix ---
+    # Extract ONLY real AST-level behavioral features per executable U# snippet:
+    #   (a) called non-generic API leaf names (index.calls[at]["api"])
+    #   (b) CLI flags passed in call arguments (--foo-bar)
+    #   (c) keyword / object-option keys passed in call arguments (foo=..., foo: ..., "foo": ...)
+    # Intersect with diff-touched symbols / public entries so zero prose or type-only noise leaks in.
+    touched_lower = {t.lower() for t in touched_symbols} | {e.lower() for e in added_entries}
+    added_lower = {e.lower() for e in added_entries}
+    ast_feature_frags: dict[str, set[str]] = defaultdict(set)
+    ast_feature_display: dict[str, str] = {}
+
+    def _add_ast_feat(raw_tok: str, label: str):
+        tok = raw_tok.strip()
+        if not tok or tok.startswith("_") or len(tok) < 4:
+            return
+        low = tok.lower()
+        if low in _STOPWORDS or _GENERIC_API_RE.match(tok):
+            return
+        if tok.endswith(("Error", "Exception", "Warning")):
+            return
+        if low not in touched_lower:
+            return
         stem = _feature_stem(tok)
-        if stem not in seen_stems and entry_frags.get(tok):
-            seen_stems.add(stem)
-            feature_pool.append((tok, True))
-    extra_feats = []
-    for tok in touched_symbols:
-        if len(tok) < 5 or tok.startswith("_") or tok.endswith(("Error", "Exception", "Warning")):
+        ast_feature_frags[stem].add(label)
+        # Prefer CLI flag or exact snake/camel spelling
+        if stem not in ast_feature_display or tok.startswith("--"):
+            ast_feature_display[stem] = tok
+
+    for at, call in index.calls.items():
+        label = at[0]
+        if label not in exec_uses:
             continue
-        if not ("_" in tok or any(c.isupper() for c in tok[1:])):
+        api = call["api"]
+        if not _GENERIC_API_RE.match(api):
+            leaf = api.rsplit(".", 1)[-1]
+            _add_ast_feat(leaf, label)
+        for arg in call.get("inputs", ()):
+            arg_txt = index.text(label, arg["range"])
+            for flag in _CLI_FLAG_RE.findall(arg_txt):
+                _add_ast_feat(flag, label)
+            for kw in _KW_PARAM_RE.findall(arg_txt):
+                _add_ast_feat(kw, label)
+            for g1, g2 in _OBJ_KEY_RE.findall(arg_txt):
+                _add_ast_feat(g1 or g2, label)
+
+    # Also capture Python/TS class-config option assignments (e.g. `serialize_by_alias = True`)
+    # strictly on assignment statements inside exec_uses (never comments/strings/imports).
+    _CFG_ASSIGN_RE = re.compile(r"^\s*([a-z][a-zA-Z0-9_]{3,})\s*=\s*(?:True|False|true|false|\{|\[|\d|['\"])", re.M)
+    for label, use in exec_uses.items():
+        for name in _CFG_ASSIGN_RE.findall(use.get("text", "")):
+            _add_ast_feat(name, label)
+
+    max_common = max(2, int(len(exec_uses) * 0.55))
+    feature_pool: list[tuple[str, bool, set[str]]] = []
+    for stem, frags in ast_feature_frags.items():
+        if not (1 <= len(frags) <= max_common):
             continue
-        stem = _feature_stem(tok)
-        if stem in seen_stems or stem in _STOPWORDS:
-            continue
-        matched = {
-            label
-            for label, use in exec_uses.items()
-            if _token_in_text(tok, use.get("text", ""))
-            and not re.search(rf"\bimport\s+{re.escape(tok)}\b", use.get("text", ""))
-        }
-        if 1 <= len(matched) <= max(1, int(len(exec_uses) * 0.55)):
-            in_p = sum(1 for u in matched if in_pairs(u))
-            extra_feats.append(((in_p > 0, in_p, len(matched)), tok, stem, matched))
-    extra_feats.sort(key=lambda x: x[0], reverse=True)
-    for _, tok, stem, matched in extra_feats:
-        if stem in seen_stems:
-            continue
-        seen_stems.add(stem)
-        entry_frags[tok] = matched
-        feature_pool.append((tok, False))
-        if len(feature_pool) >= 28:
-            break
+        disp = ast_feature_display[stem]
+        is_add = disp.lower() in added_lower
+        feature_pool.append((disp, is_add, frags))
+    feature_pool.sort(
+        key=lambda x: (
+            any(in_pairs(u) for u in x[2]),
+            x[1],
+            x[0].startswith("--"),
+            -len(x[2]),
+        ),
+        reverse=True,
+    )
+    feature_pool = feature_pool[:28]
 
     cooccur_candidates = []
-    for i, (f1, add1) in enumerate(feature_pool):
-        s1 = entry_frags[f1]
-        for f2, add2 in feature_pool[i + 1 :]:
-            s2 = entry_frags[f2]
+    for i, (f1, add1, s1) in enumerate(feature_pool):
+        for f2, add2, s2 in feature_pool[i + 1 :]:
             if s1 & s2:
                 continue  # Already jointly exercised in at least one trajectory snippet!
-            # Avoid near-substring aliases (e.g., flatten and flatten_rename)
             st1, st2 = _feature_stem(f1), _feature_stem(f2)
             if st1 in st2 or st2 in st1:
                 continue
             p1 = [aliases[u] for u in sorted(s1) if in_pairs(u)]
             p2 = [aliases[u] for u in sorted(s2) if in_pairs(u)]
-            rep1 = (p1[0] if p1 else aliases[next(iter(sorted(s1)))])
-            rep2 = (p2[0] if p2 else aliases[next(iter(sorted(s2)))])
+            rep1 = p1[0] if p1 else aliases[next(iter(sorted(s1)))]
+            rep2 = p2[0] if p2 else aliases[next(iter(sorted(s2)))]
             score = (
                 bool(p1) and bool(p2),
                 add1 and add2,
@@ -703,7 +954,7 @@ def extract_reverse_trajectory_facts(
                     score,
                     f1,
                     f2,
-                    f"- `{f1}` (in {rep1}) × `{f2}` (in {rep2}): each tested in trajectory, NEVER jointly exercised in the same snippet",
+                    f"- `{f1}` (in {rep1}) × `{f2}` (in {rep2}): each called/passed in trajectory, NEVER jointly exercised in the same snippet",
                 )
             )
 

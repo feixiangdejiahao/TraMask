@@ -45,8 +45,11 @@ from experiments.behavioral_masking.ecgc_joint_20261216.materials import (
     inputs as catalog_inputs,
 )
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
+    DEV_PAIR_ANCHOR_ADDENDUM,
+    REVERSE_PRIORITY_ADDENDUM,
     build_reverse_facts_packet,
     compact_diff_for_planner,
+    ensure_setup_pair_fallback,
 )
 from research.v6_host_graft_20261206.case_inputs import (
     ROOT,
@@ -66,9 +69,14 @@ CHECKS_DIR = ROOT / "results/behavioral_masking/20261213_history_n37_r01"
 def _build_reverse_planner_prompt(task: dict, evidence: dict, reverse_facts_text: str) -> tuple[str, str]:
     """Same MINIMAL_DESIGN prompt & intact materials as control, pairing compact diff with REVERSE BEHAVIORAL FACTS."""
     count = 10 - len(evidence["changes"])
-    instruction = grounded.MINIMAL_DESIGN + f" Return exactly {count} new experiments in priority order."
+    instruction = (
+        grounded.MINIMAL_DESIGN
+        + REVERSE_PRIORITY_ADDENDUM
+        + DEV_PAIR_ANCHOR_ADDENDUM
+        + f" Return exactly {count} new experiments in priority order."
+    )
     request = "PUBLIC REQUEST\n" + task["issue"]
-    change = compact_diff_for_planner(task["submitted_patch"], max_chars=9000)
+    change = compact_diff_for_planner(task["submitted_patch"])
     parts = [request, "SUBMITTED IMPLEMENTATION (compacted)\n" + change]
     if evidence["check_blocks"]:
         parts.append(
@@ -249,7 +257,7 @@ def run_arm(
             )
 
         focus = experiment_input(
-            item,
+            ensure_setup_pair_fallback(item, checks_map[sid]),
             slot["files"][0]["destination"],
             checks_map[sid],
             contexts[sid],

@@ -20,6 +20,7 @@ from experiments.behavioral_masking.construct_projection_20261212.disclosure imp
 from experiments.behavioral_masking.ecgc_all_20261215.hybrid import deliveries
 from experiments.behavioral_masking.ecgc_joint_20261216.materials import inputs
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
+    REVERSE_PRIORITY_ADDENDUM,
     build_reverse_facts_packet,
     compact_diff_for_planner,
 )
@@ -144,7 +145,7 @@ def run_one(key: str, arm: str, case_meta: dict, out_root: Path) -> dict:
     patch_text = Path(case_meta["patch"]).read_text(errors="replace")
     pairs_struct, pairs_text = _render_pairs(prior, programs)
     diff_text = (
-        compact_diff_for_planner(patch_text, max_chars=9000)
+        compact_diff_for_planner(patch_text)
         if arm == "reverse_facts"
         else _render_diff(patch_text)
     )
@@ -173,12 +174,17 @@ def run_one(key: str, arm: str, case_meta: dict, out_root: Path) -> dict:
     parts.append("PUBLIC REQUEST\n" + issue)
     user_prompt = redact("\n\n".join(parts))
 
+    system_prompt = (
+        PLANNER_SYSTEM + REVERSE_PRIORITY_ADDENDUM
+        if arm == "reverse_facts"
+        else PLANNER_SYSTEM
+    )
     t0 = time.monotonic()
     error = ""
     selected = []
     try:
         parsed = llm.complete(
-            PLANNER_SYSTEM,
+            system_prompt,
             user_prompt,
             dst,
             root=ROOT,

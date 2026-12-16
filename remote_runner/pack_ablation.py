@@ -46,8 +46,10 @@ from experiments.behavioral_masking.ecgc_joint_20261216.materials import (
     inputs as catalog_inputs,
 )
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
+    REVERSE_PRIORITY_ADDENDUM,
     build_reverse_facts_packet,
     compact_diff_for_planner,
+    ensure_setup_pair_fallback,
 )
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.run_dev_ablation import (
     CHECKS_DIR,
@@ -164,7 +166,7 @@ def cmd_pack_ext(args: argparse.Namespace) -> None:
 
         for arm in ("control", "reverse_facts"):
             diff_text = (
-                compact_diff_for_planner(patch_text, max_chars=9000)
+                compact_diff_for_planner(patch_text)
                 if arm == "reverse_facts"
                 else _render_diff(patch_text)
             )
@@ -179,13 +181,18 @@ def cmd_pack_ext(args: argparse.Namespace) -> None:
                     + pkt["text"]
                 )
             parts.append("PUBLIC REQUEST\n" + issue)
+            system_prompt = (
+                PLANNER_SYSTEM + REVERSE_PRIORITY_ADDENDUM
+                if arm == "reverse_facts"
+                else PLANNER_SYSTEM
+            )
             payload = {
                 "model": args.model,
                 "temperature": 0,
                 "response_format": {"type": "json_object"},
                 "stream": False,
                 "messages": [
-                    {"role": "system", "content": PLANNER_SYSTEM},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": redact("\n\n".join(parts))},
                 ],
             }
@@ -412,7 +419,13 @@ def _parse_dev_selections(plan_run_dir: Path, pairs: dict) -> tuple[dict, dict, 
 
 def _build_writer_focus(sid, item, slot, check_ev, ctx, repo_paths):
     focus = experiment_input(
-        item, slot["files"][0]["destination"], check_ev, ctx, repo_paths, {}, by_pair=True
+        ensure_setup_pair_fallback(item, check_ev),
+        slot["files"][0]["destination"],
+        check_ev,
+        ctx,
+        repo_paths,
+        {},
+        by_pair=True,
     )
     return re.sub(
         r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b",
