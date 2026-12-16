@@ -46,7 +46,8 @@ from experiments.behavioral_masking.ecgc_joint_20261216.materials import (
     inputs as catalog_inputs,
 )
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
-    REVERSE_PRIORITY_ADDENDUM,
+    V4_EXT_PLANNER_SYSTEM,
+    V4_WRITER_PROGRAM,
     build_reverse_facts_packet,
     compact_diff_for_planner,
     ensure_setup_pair_fallback,
@@ -182,7 +183,7 @@ def cmd_pack_ext(args: argparse.Namespace) -> None:
                 )
             parts.append("PUBLIC REQUEST\n" + issue)
             system_prompt = (
-                PLANNER_SYSTEM + REVERSE_PRIORITY_ADDENDUM
+                V4_EXT_PLANNER_SYSTEM
                 if arm == "reverse_facts"
                 else PLANNER_SYSTEM
             )
@@ -512,7 +513,11 @@ def cmd_pack_dev_write(args: argparse.Namespace) -> None:
                             assignment_rank=item["rank"],
                             binding=None,
                             projected=True,
-                            experiment_prompt=grounded.MINIMAL_PROGRAM,
+                            experiment_prompt=(
+                                V4_WRITER_PROGRAM
+                                if arm == "reverse_facts"
+                                else grounded.MINIMAL_PROGRAM
+                            ),
                         )
                     except _CapturedTurn1 as cap:
                         redacted_msgs = [
@@ -685,7 +690,11 @@ def cmd_replay_dev(args: argparse.Namespace) -> None:
                         assignment_rank=rank,
                         binding=None,
                         projected=True,
-                        experiment_prompt=grounded.MINIMAL_PROGRAM,
+                        experiment_prompt=(
+                            V4_WRITER_PROGRAM
+                            if arm == "reverse_facts"
+                            else grounded.MINIMAL_PROGRAM
+                        ),
                     )
                     for r in admitted:
                         r["slot_rank"] = rank

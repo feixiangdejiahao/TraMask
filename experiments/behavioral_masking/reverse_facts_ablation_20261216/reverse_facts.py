@@ -19,10 +19,12 @@ from collections import defaultdict
 import re
 
 from eviweave.agentic_construct import split_prod_patch_by_file
+from eviweave.behavior_paths import Uses
 from eviweave.contrast_design import evidence_relevance
+from eviweave.experiment_input import ROW_FORMAT
 from eviweave.observation_gaps import HOSTS
 from eviweave.observation_search import JointConditions, projection_name
-from eviweave.path_selection import Uses, syntax_key
+from eviweave.role_alignment import syntax_key
 
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 _MEMBER_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_]{1,})")
@@ -47,19 +49,56 @@ _METHOD_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?::[^{=]+)?\{"
 )
 
-# Root Cause 2 + Root Cause 4 fix: general priority & single-contrast conciseness rule.
-REVERSE_PRIORITY_ADDENDUM = (
-    "\n\nSlot priority: allocate the earliest slots first to (1) any concrete tension or "
-    "contradiction between an observed trajectory check/early-exit and the public request, "
-    "(2) diff-added CLI flags, options, or public entries with zero/rare trajectory runs, and "
-    "(3) cross-feature co-occurrence or split-observed gaps. Use remaining slots for routine "
-    "clause coverage. Never drop an identified concrete tension to cover a low-risk routine clause. "
-    "Keep each slot to ONE single minimal contrast (~60 words); do not pack multiple sub-scenarios "
-    "into one slot."
+# v4 Planner & Writer prompts (single source of truth across local and remote runners).
+# Fixes v3 CoT-proven regressions:
+#   - RC-A: remove "concrete tension" / "Never drop" loop triggers; add balanced checklist,
+#           anti-rationalization, and immediate-commit discipline.
+#   - RC-B: compact_diff_for_planner defaults to 15k fair-waterfill (100% file coverage on
+#           EXT-110 & DEV-35 while preventing prompt bloat).
+#   - Writer v4 (W1_focused + read-all-named-fields): cuts Writer reasoning -55% / total -41%
+#           while ensuring every field named in `read` is captured (prevents S064/02 omission).
+V4_EXT_PLANNER_SYSTEM = """Design 10 minimal public API distinguishing experiments for an implementation under development.
+A combination gap is a concrete input, option interaction, or ordering where a partial implementation and a correct one agree on prior trajectory examples yet disagree at a real public observation. Never assume the patch or trajectory assertions are correct.
+
+Use REVERSE BEHAVIORAL FACTS together with the public request as a balanced checklist:
+1. Cross-feature co-occurrence gaps and split-observed conditions: exercise BOTH features together on the SAME subject in ONE call at the same public read.
+2. Diff-added public entries, options, or CLI flags with zero or rare trajectory runs.
+3. Patch-side branches, defaults, and early-exits that may silently skip or alter an ordinary input.
+4. Core public-request behaviors, callbacks, side-effects, and return representations that prior trajectory fragments did not directly observe.
+
+Key rules:
+- Whenever an observed behavior or missing side-effect looks ambiguous under the public request, TEST IT directly—never rationalize it away as "probably expected".
+- Commit each single minimal contrast (~50 words) immediately as you identify it and move on. Do NOT enumerate all possible bugs in the diff or debate rankings across dozens of candidates.
+- Keep one crisp contrast per slot: state exact literal operands for control and variant and the exact public observation/timing on both. No code, predictions, or verdicts.
+
+Return JSON only: {"selected":[{"keep":"public call and minimal setup","control":"ordinary baseline input","variant":"minimal distinguishing input or sequence","read":"exact public observation on both"}]}. Return exactly 10 experiments in priority order."""
+
+V4_DEV_PLANNER_ADDENDUM = (
+    "\n\nUse REVERSE BEHAVIORAL FACTS together with the public request as a balanced checklist: "
+    "(1) cross-feature co-occurrence gaps and split-observed conditions (exercise BOTH features "
+    "together on the SAME subject in ONE call), (2) diff-added public entries, options, or CLI "
+    "flags with zero or rare trajectory runs, (3) patch-side branches, defaults, and early-exits "
+    "that may silently skip or alter an ordinary input, and (4) core public-request behaviors, "
+    "callbacks, and side-effects not directly observed in prior fragments. "
+    "Whenever an observed behavior or missing side-effect looks ambiguous under the public request, "
+    "TEST IT directly—never rationalize it away as expected. Commit each single minimal contrast "
+    "(~60 words) immediately as you identify it and move on; do NOT enumerate all possible bugs in "
+    "the diff or debate rankings across dozens of candidates."
 )
+REVERSE_PRIORITY_ADDENDUM = V4_DEV_PLANNER_ADDENDUM
+
 DEV_PAIR_ANCHOR_ADDENDUM = (
     " Cite at least one closest P# in pairs whenever any P# shares imports/setup, "
     "even when testing an unexercised feature."
+)
+
+V4_WRITER_PROGRAM = (
+    """You are writing ONE of 10 independent single-contrast experiments. You have exactly ONE execution via run_probe_test. Reading is complete; no preliminary tool calls or exploration.
+
+Implement ONLY the single assigned comparison in MATCHED INPUTS (typically 2 rows: `control` and `variant`, plus at most 1 simplest plain baseline row ONLY if `control` is complex). Do NOT add extra scenarios for other clauses of the public request—other slots cover them. Keep the program short and direct (about 25-60 lines). Reuse imports and working public setup from the cited example; never import private patch-only helpers or modify the API.
+
+Keep the same public read and live subject across the comparison: record EVERY public field, state property, and side-effect named in the assigned `read` section (do not omit any listed field), capturing the first raw result before cleanup; isolate exceptions per row (phase "observed" on success, actual failing phase and error on exception); never assert or judge verdicts. Top-level imports in imports, unindented statements in body ending with return of a plain JSON object (JS/TS body is async). Once imports and the 2-3 rows are clear, call run_probe_test immediately."""
+    + ROW_FORMAT
 )
 
 
@@ -273,7 +312,7 @@ def _compact_single_file(lines: list[str], budget: int) -> str:
     return "\n".join(kept_blocks)
 
 
-def compact_diff_for_planner(submitted_patch: str, *, max_chars: int = 24000) -> str:
+def compact_diff_for_planner(submitted_patch: str, *, max_chars: int = 15000) -> str:
     """Compact production diff fairly across ALL modified files without prefix-truncating tail files."""
     prod_files = _split_diff_files(submitted_patch)
     if not prod_files:
@@ -332,8 +371,6 @@ def extract_patch_decisions(
             return
         low = tok.lower()
         if low in _STOPWORDS or len(tok) < 4:
-            return
-        if tok.endswith(("Error", "Exception", "Warning", "State", "Context", "Record", "Schema", "Helper", "Props", "Info", "Config", "Options", "Result", "Delta", "Map", "Tracker")):
             return
         if kind == "fn" and tok[0].isupper() and not any(c.islower() for c in tok[1:]):
             return
@@ -432,10 +469,8 @@ def extract_patch_decisions(
             if is_added and not in_type_block and not stripped.startswith(("private ", "protected ", "readonly ")):
                 for g1, g2 in _OBJ_KEY_RE.findall(body):
                     opt = g1 or g2
-                    if opt and (opt.lower() in issue_tokens or "_" in opt or any(c.isupper() for c in opt[1:])):
-                        # Skip return/dict construction of internal state fields unless named in issue
-                        if opt.lower() in issue_tokens:
-                            _record_public(opt, kind="opt")
+                    if opt and opt.lower() in issue_tokens:
+                        _record_public(opt, kind="opt")
 
             if not is_added:
                 continue
@@ -626,13 +661,11 @@ def extract_reverse_trajectory_facts(
         f"{e} (0 runs)"
         for e in added_entries[:35]
         if not entry_frags.get(e)
-        and (e.startswith("--") or "_" in e or any(c.isupper() for c in e[1:]))
     ][:5]
     rare_entries = [
         f"{e} ({len(entry_frags[e])} runs)"
         for e in added_entries[:35]
         if 1 <= len(entry_frags.get(e, ())) <= 2
-        and (e.startswith("--") or "_" in e or any(c.isupper() for c in e[1:]))
     ][:5]
     sparse_entries = (unexercised_entries + rare_entries)[:8]
 
@@ -945,8 +978,6 @@ def extract_reverse_trajectory_facts(
                 bool(p1) and bool(p2),
                 add1 and add2,
                 add1 or add2,
-                (f1.startswith("--") or "_" in f1 or any(c.isupper() for c in f1[1:]))
-                and (f2.startswith("--") or "_" in f2 or any(c.isupper() for c in f2[1:])),
                 -min(len(s1), len(s2)),
             )
             cooccur_candidates.append(

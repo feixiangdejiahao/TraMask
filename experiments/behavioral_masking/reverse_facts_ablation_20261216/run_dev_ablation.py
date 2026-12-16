@@ -46,7 +46,8 @@ from experiments.behavioral_masking.ecgc_joint_20261216.materials import (
 )
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
     DEV_PAIR_ANCHOR_ADDENDUM,
-    REVERSE_PRIORITY_ADDENDUM,
+    V4_DEV_PLANNER_ADDENDUM,
+    V4_WRITER_PROGRAM,
     build_reverse_facts_packet,
     compact_diff_for_planner,
     ensure_setup_pair_fallback,
@@ -71,7 +72,7 @@ def _build_reverse_planner_prompt(task: dict, evidence: dict, reverse_facts_text
     count = 10 - len(evidence["changes"])
     instruction = (
         grounded.MINIMAL_DESIGN
-        + REVERSE_PRIORITY_ADDENDUM
+        + V4_DEV_PLANNER_ADDENDUM
         + DEV_PAIR_ANCHOR_ADDENDUM
         + f" Return exactly {count} new experiments in priority order."
     )
@@ -303,7 +304,11 @@ def run_arm(
                 assignment_rank=item["rank"],
                 binding=None,
                 projected=True,
-                experiment_prompt=grounded.MINIMAL_PROGRAM,
+                experiment_prompt=(
+                    V4_WRITER_PROGRAM
+                    if arm == "reverse_facts"
+                    else grounded.MINIMAL_PROGRAM
+                ),
             )
             for r in admitted:
                 r["slot_rank"] = item["rank"]

@@ -20,7 +20,7 @@ from experiments.behavioral_masking.construct_projection_20261212.disclosure imp
 from experiments.behavioral_masking.ecgc_all_20261215.hybrid import deliveries
 from experiments.behavioral_masking.ecgc_joint_20261216.materials import inputs
 from experiments.behavioral_masking.reverse_facts_ablation_20261216.reverse_facts import (
-    REVERSE_PRIORITY_ADDENDUM,
+    V4_EXT_PLANNER_SYSTEM,
     build_reverse_facts_packet,
     compact_diff_for_planner,
 )
@@ -175,7 +175,7 @@ def run_one(key: str, arm: str, case_meta: dict, out_root: Path) -> dict:
     user_prompt = redact("\n\n".join(parts))
 
     system_prompt = (
-        PLANNER_SYSTEM + REVERSE_PRIORITY_ADDENDUM
+        V4_EXT_PLANNER_SYSTEM
         if arm == "reverse_facts"
         else PLANNER_SYSTEM
     )
