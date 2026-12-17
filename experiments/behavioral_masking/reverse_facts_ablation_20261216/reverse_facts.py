@@ -60,6 +60,8 @@ _METHOD_RE = re.compile(
 V4_EXT_PLANNER_SYSTEM = """Design 10 minimal public API distinguishing experiments for an implementation under development.
 A combination gap is a concrete input, option interaction, or ordering where a partial implementation and a correct one agree on prior trajectory examples yet disagree at a real public observation. Never assume the patch or trajectory assertions are correct.
 
+Start from real working public calls and reads in the trajectory fragments. Keep the working setup and vary ONE minimal input, omission, combination, or ordering that could separate two interpretations at the same public read.
+
 Use REVERSE BEHAVIORAL FACTS together with the public request as a balanced checklist:
 1. Cross-feature co-occurrence gaps and split-observed conditions: exercise BOTH features together on the SAME subject in ONE call at the same public read.
 2. Diff-added public entries, options, or CLI flags with zero or rare trajectory runs.
